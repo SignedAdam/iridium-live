@@ -85,9 +85,14 @@ enum MenuPanel {
         var size = host.fittingSize
         size.width = min(max(size.width.rounded(.up), 160), 340)
         size.height = size.height.rounded(.up)
+        let area = screen(near: anchor).visibleFrame
+        let tallest = min(area.height - 2 * edge, 560)
+        if size.height > tallest {
+            size.height = tallest
+            host.rootView = MenuContent(items: items, height: tallest)
+        }
         let panel = makePanel()
         panel.contentView = host
-        let area = screen(near: anchor).visibleFrame
         var origin = place(size, area)
         origin.x = min(max(origin.x, area.minX + edge), max(area.minX + edge, area.maxX - size.width - edge))
         origin.y = min(max(origin.y, area.minY + edge), max(area.minY + edge, area.maxY - size.height - edge))
@@ -197,6 +202,7 @@ private extension NSPoint {
 
 private struct MenuContent: View {
     let items: [MenuItem]
+    var height: CGFloat? = nil // set when the items do not fit: they scroll, starting at the checked one
     @State private var tops: [String: CGFloat] = [:]
     @State private var shown = false
 
@@ -204,6 +210,26 @@ private struct MenuContent: View {
     private var symbolic: Bool { items.contains { $0.symbol != nil || $0.icon != nil } }
 
     var body: some View {
+        Group {
+            if let height {
+                ScrollViewReader { proxy in
+                    ScrollView { rows }
+                        .frame(height: height)
+                        .onAppear { if let checked = items.first(where: { $0.checked }) { proxy.scrollTo(checked.id, anchor: .center) } }
+                }
+            } else {
+                rows
+            }
+        }
+        .coordinateSpace(name: "menu")
+        .background(Glass(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .opacity(shown ? 1 : 0)
+        .scaleEffect(shown ? 1 : 0.96, anchor: .top)
+        .onAppear { withAnimation(.easeOut(duration: 0.1)) { shown = true } }
+    }
+
+    private var rows: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(items) { item in
                 if item.isSeparator {
@@ -219,12 +245,6 @@ private struct MenuContent: View {
         }
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .coordinateSpace(name: "menu")
-        .background(Glass(cornerRadius: 12))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .opacity(shown ? 1 : 0)
-        .scaleEffect(shown ? 1 : 0.96, anchor: .top)
-        .onAppear { withAnimation(.easeOut(duration: 0.1)) { shown = true } }
     }
 
     private func row(_ item: MenuItem) -> some View {

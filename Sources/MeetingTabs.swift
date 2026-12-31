@@ -139,6 +139,12 @@ private struct LineDock: View {
                 MeetingIconButton(symbol: "trash", tip: "Delete line", tint: accent) { editor.deleteActiveLine() }
                 MeetingIconButton(symbol: "checkmark", tip: "Done (Return)") { editor.deactivate() }
             }
+            if let heard = line.heard {
+                Text("Heard: \(heard)")
+                    .font(tiktok(11.5))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             SnippetPlayerView(player: player, lineID: line.id, lineRange: line.range)
         }
         .padding(.horizontal, 14)

@@ -22,6 +22,8 @@ struct TranscriptLine: Equatable {
     let speaker: String
     let colorIndex: Int
     let range: ClosedRange<TimeInterval>
+    /// What speech recognition heard, when AI correction changed the line.
+    let heard: String?
 }
 
 enum TextTrait { case bold, italic, underline }
@@ -108,7 +110,8 @@ final class TranscriptEditor: NSObject {
         let turn = transcript.turns[index]
         return TranscriptLine(id: turn.id, speaker: transcript.name(for: turn.speakerID),
                               colorIndex: transcript.speakerIDs.firstIndex(of: turn.speakerID) ?? 0,
-                              range: turn.start...max(turn.start, turn.end))
+                              range: turn.start...max(turn.start, turn.end),
+                              heard: turn.heard == turn.text ? nil : turn.heard)
     }
 
     private func setActive(_ line: TranscriptLine?) {

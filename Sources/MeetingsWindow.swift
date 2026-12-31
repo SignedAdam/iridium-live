@@ -210,6 +210,7 @@ struct MeetingsView: View {
                                     MeetingRow(meeting: meeting,
                                                selected: meetings.selectedID == meeting.id,
                                                progress: meetings.progress[meeting.id],
+                                               correcting: meetings.correcting.contains(meeting.id),
                                                select: { meetings.selectedID = meeting.id },
                                                items: { rowItems(meeting) })
                                 }
@@ -262,7 +263,7 @@ struct MeetingsView: View {
 
     @ViewBuilder private var detail: some View {
         if let meeting = selected {
-            MeetingDetail(meeting: meeting, meetings: meetings, ui: ui).id(meeting.id)
+            MeetingDetail(meeting: meeting, meetings: meetings, ui: ui, api: model.settings.apiKey).id(meeting.id)
         } else {
             VStack(spacing: 12) {
                 Image(systemName: "waveform")
@@ -304,8 +305,13 @@ struct MeetingsView: View {
                      action: { meetings.selectedID = meeting.id }),
             MenuItem(id: "transcribe", title: meeting.state == .done ? "Re-transcribe" : "Transcribe",
                      symbol: "text.viewfinder", action: { meetings.transcribe(meeting.id) }),
-            MeetingEngines.chooserItem(for: meeting) { meetings.transcribe(meeting.id, engineID: $0) },
+            MeetingEngines.chooserItem(for: meeting, api: model.settings.apiKey) { meetings.transcribe(meeting.id, engineID: $0) },
         ]
+        if meeting.state == .done, meetings.canCorrect {
+            items.append(MenuItem(id: "correct", title: "Correct with AI", symbol: "wand.and.stars",
+                                  enabled: !meetings.correcting.contains(meeting.id),
+                                  action: { meetings.correct(meeting.id) }))
+        }
         if meeting.state == .done, meetings.canSummarize {
             items.append(MenuItem(id: "summarize", title: "Summarize", symbol: "sparkles",
                                   action: { meetings.summarize(meeting.id) }))
@@ -344,6 +350,7 @@ private struct MeetingRow: View {
     let meeting: Meeting
     let selected: Bool
     let progress: Double?
+    let correcting: Bool
     let select: @MainActor () -> Void
     let items: @MainActor () -> [MenuItem]
     @State private var hovering = false
@@ -393,7 +400,7 @@ private struct MeetingRow: View {
 
     private var stateText: String {
         switch meeting.state {
-        case .done: "Transcribed"
+        case .done: correcting ? "Correcting" : "Transcribed"
         case .running: progress.map { "Transcribing \(Int($0 * 100))%" } ?? "Transcribing"
         case .failed: "Failed"
         case .none: "Not transcribed"

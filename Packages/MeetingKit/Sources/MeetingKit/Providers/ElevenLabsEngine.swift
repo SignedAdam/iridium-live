@@ -2,19 +2,33 @@ import Foundation
 
 public final class ElevenLabsEngine: TranscriptionEngine, @unchecked Sendable {
 
-    public let id = EngineID.elevenLabs
-    public let displayName = "ElevenLabs Scribe v2"
+    public enum Model: String, Sendable {
+        case v2 = "scribe_v2"
+        case v3 = "scribe_v3"
+    }
+
+    public let id: String
+    public let displayName: String
     public let supportsDiarization = true
     public let isLocal = false
 
     private let apiKey: String
 
-    private let modelID = "scribe_v2"
+    private let modelID: String
 
     private let endpoint = URL(string: "https://api.elevenlabs.io/v1/speech-to-text")!
 
-    public init(apiKey: String) {
+    public init(apiKey: String, model: Model) {
         self.apiKey = apiKey
+        modelID = model.rawValue
+        switch model {
+        case .v2:
+            id = EngineID.elevenLabs
+            displayName = "ElevenLabs Scribe v2"
+        case .v3:
+            id = EngineID.elevenLabsV3
+            displayName = "ElevenLabs Scribe v3"
+        }
     }
 
     public func transcribe(
@@ -122,9 +136,8 @@ public final class ElevenLabsEngine: TranscriptionEngine, @unchecked Sendable {
             appendField("diarize", "false")
         }
 
-        if let hint = options.languageHint?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !hint.isEmpty {
-            appendField("language_code", hint)
+        if let code = options.languageCode {
+            appendField("language_code", code)
         }
 
         body.appendString("--\(boundary)\r\n")

@@ -301,6 +301,9 @@ class Provider(NamedTuple):
     quiet: tuple[dict, ...]
     accounting: dict
     stream: bool = False  # ask for the answer streamed (server-sent events)
+    temperature: bool = True  # takes temperature 0
+    json_object: bool = True  # takes response_format json_object
+    thinking: bool = False  # thinks before answering whatever it is asked: room for that in the budget
 
 
 API = "api"  # the API of Settings, Provider: Albastar or any OpenAI-compatible base URL (remote.api)
@@ -312,6 +315,11 @@ PROVIDERS = {
                      "max_completion_tokens", ({"reasoning_effort": "none", "reasoning_format": "hidden"},
                                                {"reasoning_effort": "low", "reasoning_format": "hidden"}, {}),
                      {}),
+    # Anthropic's OpenAI-compatible endpoint: Claude 4.7 and later refuse a temperature below 1, response_format takes
+    # only a strict json_schema, and Claude 5 thinks by default, its thinking counted in max_tokens
+    "anthropic": Provider("Anthropic", "https://api.anthropic.com/v1/chat/completions", "ANTHROPIC_API_KEY",
+                          "max_tokens", ({},), {"stream_options": {"include_usage": True}}, stream=True,
+                          temperature=False, json_object=False, thinking=True),
 }
 AUTO = "auto"
 AUTO_REQUIREMENTS = {"reasoning": "off"}  # a phrase needs a model that answers at once
@@ -387,7 +395,7 @@ class Remote:
         self.shots = [message for phrase, clean in SHOTS
                       for message in ({"role": "user", "content": phrase},
                                       {"role": "assistant", "content": clean})]
-        self.json_format = True
+        self.json_format = self.provider.json_object
         self.wait_s: float | None = None
         self.trace: dict = {}
         self.warmed = float("-inf")
@@ -642,8 +650,9 @@ class Remote:
                 "completion_tokens": completion_tokens, "cost_usd": cost}
 
     def _body(self, text: str, context: str = "", whole: bool = False, correcting: int | None = None) -> bytes:
+        thinking = THINKING if self.quiet or self.provider.thinking else 0
         room = (min(WHOLE_MAX_NEW, len(text) // 2 + 300) if whole
-                else max(32, min(MAX_NEW, len(text) // 2 + 24))) + (THINKING if self.quiet else 0)
+                else max(32, min(MAX_NEW, len(text) // 2 + 24))) + thinking
         if correcting:
             system = system_prompt() + CORRECTING.format(reach=correcting)
             shots = [message for earlier, phrase, answer in CORRECTING_SHOTS
@@ -664,7 +673,7 @@ class Remote:
         return json.dumps({
             "model": self.model_id,
             "messages": messages,
-            "temperature": 0,
+            **({"temperature": 0} if self.provider.temperature else {}),
             "stream": self.provider.stream,
             self.provider.budget: room,
             **self.provider.accounting,

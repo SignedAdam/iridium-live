@@ -18,10 +18,14 @@ Commands arrive as lines on stdin:
     start | stop | cancel        one recording (a take) from the microphone
     takes keep|drop FOLDER       where takes are written and whether their audio is kept
     retake ID "FILE"             transcribe a saved take again under that history id
-    asr NAME | unload            load or release the speech model; `asr api` loads none and transcribes at the API
-                                 after stop (remote.py), `asr api-live` over its realtime socket (realtime.py)
+    asr NAME | unload            load or release the speech model; `asr tinyasr:LANGUAGE` is TinyASR in that language
+                                 (tinyasr.py); `asr api` loads none and transcribes at the API after stop (remote.py),
+                                 `asr api-live` over its realtime socket (realtime.py), and apple, elevenlabs,
+                                 elevenlabs-v3, assemblyai and deepgram in the app (bridge.py)
     api {"base", "key_env", "name", "model", "timeout_s", "fallback"}   the API (base URL, the environment variable
-                                 with its key, its name for the status line), its speech model, what a failed take does
+                                 with its key, its name for the status line), its speech model, and for the app's
+                                 engines too the longest wait for one phrase and what a failed take does
+    speech N {"text"|"caption"|"error": "…"}   the app's answer to speech request N
     models                       list the API's models: answered with a `models` event
     cleanup off|PROVIDER:MODEL, polish on|off, rules, corrections, benchmark, compare, failure, timeout SECONDS
     hold SECONDS, instructions "TEXT", context "TEXT", rewrite ID "TEXT"
@@ -30,6 +34,8 @@ Events leave as one JSON object per line on stdout:
     state, level, partial, final, type, session, rewritten, benchmark, work, notice, ready, stalled, restart
     asr | cleanup                model state: loading, downloading, ready, error, unloaded, off
     take                         one recording: recording, captured, done, empty, failed, discarded
+    speech                       a request to the app's engines, numbered in `request`: transcribe a file, or open,
+                                 audio, commit or drop of a phrase's Apple stream
     log                          one decision and why, for the app's event log
 Every final and session event carries the take it came from; `late` marks a final that arrives after its recording
 stopped, which the app types only if nothing has moved since.
@@ -57,6 +63,7 @@ import sounddevice as sd
 from fermion._speech.engine import read_audio
 
 import asr
+import bridge
 import cleanup as cleanup_model
 import segmenter as seg
 import takes as takes_module
@@ -72,8 +79,13 @@ SILENT_AFTER_S = 1.0
 CACHE_DIR = Path.home() / ".cache" / "iridium-live"
 if not CACHE_DIR.exists() and (CACHE_DIR.parent / "phonon-live").exists():
     (CACHE_DIR.parent / "phonon-live").rename(CACHE_DIR)
-REMOTE_SPEECH = (remote.ENGINE, realtime.ENGINE)
-ENGINES = sorted([*asr.MODELS, *REMOTE_SPEECH])
+REMOTE_SPEECH = (remote.ENGINE, realtime.ENGINE, *bridge.ENGINES)
+
+
+def is_engine(name: str) -> bool:
+    return name in REMOTE_SPEECH or asr.repo(name) is not None
+
+
 STOP, QUIT, CONTROL, CANCEL, RESTART = "stop", "quit", "control", "cancel", "restart"
 
 
@@ -152,15 +164,18 @@ class TimedSpeech:
 
     @property
     def deferred(self) -> bool:
-        """Finals are submitted and come back later as `heard` jobs (the API); else they are decoded here."""
+        """Finals are submitted and come back later as `heard` jobs (engines elsewhere); else they are decoded here."""
         return getattr(self.speech, "deferred", False)
 
     def partial(self, audio, phrase) -> str:
-        if not self.deferred:
+        """A caption of the open phrase, from the engine's own stream when it has one."""
+        if not hasattr(self.speech, "partial"):
             return self.transcribe_array(audio)[0]
+        start = time.perf_counter()
         answer = self.speech.partial(audio, phrase)
         if answer is None:
             return ""
+        self.decode_ms = (time.perf_counter() - start) * 1000
         text, self.audio_s = answer
         return text
 
@@ -268,7 +283,7 @@ class ModelSlot:
             return key
         if key in REMOTE_SPEECH:
             return key
-        return asr.MODELS.get(key) if key else None
+        return asr.repo(key) if key else None
 
     def remote(self, key: str | None) -> bool:
         if self.kind == "cleanup":
@@ -287,7 +302,8 @@ class ModelSlot:
             return
         if self.kind == "cleanup":
             if not self.remote(key):
-                self.say("error", key, message="cleanup runs at a provider: use groq:MODEL or openrouter:MODEL")
+                self.say("error", key,
+                         message="cleanup runs at a provider: use groq, openrouter, anthropic or api, as PROVIDER:MODEL")
                 self.want = self.key
                 return
             if not key.partition(":")[2]:
@@ -416,18 +432,19 @@ class ModelSlot:
 
 
 def load_fallback():
-    """Phonon-2 for a take the API could not transcribe. Runs on the lane's own thread, which also decodes with it."""
+    """Phonon-2 for a take the API or a Swift engine could not transcribe. Runs on the lane's own thread, which also
+    decodes with it."""
     asr.ensure("phonon-2", lambda fraction: None)
     model = asr.load("phonon-2", CACHE_DIR)
     asr.warm_up(TimedSpeech(model))
-    print("api fallback: Phonon-2 loaded on this Mac", file=sys.stderr, flush=True)
+    print("fallback: Phonon-2 loaded on this Mac", file=sys.stderr, flush=True)
     return model
 
 
 def release_fallback() -> None:
     gc.collect()
     mx.clear_cache()
-    print("api fallback: Phonon-2 released", file=sys.stderr, flush=True)
+    print("fallback: Phonon-2 released", file=sys.stderr, flush=True)
 
 
 def _throttled(report, every: float = 0.25):
@@ -644,9 +661,11 @@ class Recorder:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--wav", help="on start, play this file at real time instead of opening the microphone")
-    parser.add_argument("--asr", choices=ENGINES, default="phonon-2", help="the speech model to load")
+    parser.add_argument("--asr", default="phonon-2", help="the speech model to load, a name the asr command takes")
     parser.add_argument("--takes", help="write recordings to this folder before the app says where they belong")
     args = parser.parse_args()
+    if not is_engine(args.asr):
+        parser.error(f"no speech engine is called {args.asr}")
     faulthandler.enable()
 
     events = Events()
@@ -659,8 +678,9 @@ def main() -> None:
     session: seg.Segmenter | None = None
 
     def stopped() -> None:
-        """Right after a stop: work is pending while the main loop still has the take (a busy loop, or the API)."""
-        api_stream.end()
+        """Right after a stop: work is pending while the main loop still has the take (a busy loop, or an engine
+        elsewhere)."""
+        end_stream()
         take = recorder.take
         work.update(lambda: take in open_takes)
 
@@ -683,13 +703,34 @@ def main() -> None:
             return
         events.send({"kind": "models", "base": base, "models": remote.choices(ids)})
 
+    api_client = remote.Client(remote.api)
+    swift = bridge.Bridge(events.send)
     api_stream = realtime.Stream(remote.api, notice=tell)
-    lane = remote.Lane(remote.Client(remote.api), lambda phrase: audio.put(Job("heard", (phrase,))),
+    apple_stream = bridge.Stream(swift, notice=tell)
+    streams = (api_stream, apple_stream)
+    streaming = [None]  # the stream the recording began, ended when it stops
+    lane = remote.Lane(lambda phrase: audio.put(Job("heard", (phrase,))),
                        load_local=load_fallback, release_local=release_fallback, notice=tell)
-    api_failed: dict[str, str] = {}
-    speech_slot = ModelSlot("asr", events, control, audio,
-                            {remote.ENGINE: remote.Speech(lane, holds=True),
-                             realtime.ENGINE: remote.Speech(lane, live=api_stream)})
+    engine_failed: dict[str, str] = {}
+    remote_speech = {remote.ENGINE: remote.Speech(lane, api_client, holds=True),
+                     realtime.ENGINE: remote.Speech(lane, api_client, live=api_stream, partials=True),
+                     **{engine: remote.Speech(lane, bridge.Client(swift, engine),
+                                              live=apple_stream if engine == bridge.APPLE else None)
+                        for engine in bridge.ENGINES}}
+    speech_slot = ModelSlot("asr", events, control, audio, remote_speech)
+
+    def begin_stream() -> None:
+        """A recording starts: the stream of the speech it is heard by, if that has one, opens for it."""
+        speech_wanted = remote_speech.get(speech_slot.want)
+        streaming[0] = speech_wanted.live if speech_wanted is not None else None
+        if streaming[0] is not None:
+            streaming[0].begin()
+
+    def end_stream() -> None:
+        stream, streaming[0] = streaming[0], None
+        if stream is not None:
+            stream.end()
+
     cleanup_slot = ModelSlot("cleanup", events, control, audio)
     speech = TimedSpeech(None)
     stable = StablePrefix(TYPE_HOLD_S)
@@ -736,17 +777,19 @@ def main() -> None:
 
         for line in sys.stdin:
             command, _, argument = line.strip().partition(" ")
+            if command == "speech":
+                swift.answer(argument)
+                continue
             if command == "compare":
                 compare[:] = [model for model in argument.split(",") if model]
                 comparing()
                 continue
             if command == "start":
                 resume()
-                if speech_slot.want == realtime.ENGINE:
-                    api_stream.begin()
+                begin_stream()
                 recorder.start(context)
                 if not recorder.recording:
-                    api_stream.end()
+                    end_stream()
                 context = ""
                 if isinstance(cleaner := cleanup_slot.model, cleanup_model.Remote) and not cleaner.stale():
                     cleaner.warm()
@@ -754,7 +797,7 @@ def main() -> None:
                 recorder.stop()
             elif command == "cancel":
                 recorder.cancel()
-                api_stream.end()
+                end_stream()
             elif command == "hold":
                 stable.hold_s = min(max(float(argument), 0.2), 3.0)
             elif command == "cleanup":
@@ -775,7 +818,7 @@ def main() -> None:
             elif command == "benchmark":
                 benchmarking = argument == "on"
                 comparing()
-            elif command == "asr" and argument in ENGINES:
+            elif command == "asr" and is_engine(argument):
                 resume()
                 speech_slot.request(argument)
             elif command == "unload":
@@ -786,8 +829,10 @@ def main() -> None:
                 try:
                     config = json.loads(argument)
                     moved = remote.api.update(config.get("base"), config.get("key_env"), config.get("name"))
-                    model_changed = config.get("model") and config.get("model") != lane.client.model
-                    lane.configure(config.get("model"), config.get("timeout_s"), config.get("fallback"))
+                    model_changed = config.get("model") and config.get("model") != api_client.model
+                    api_client.configure(config.get("model"), config.get("timeout_s"))
+                    swift.timeout_s = api_client.timeout_s
+                    lane.configure(config.get("fallback"))
                     if moved or model_changed:
                         api_stream.configure(config.get("model"))
                 except Exception as exc:
@@ -1003,8 +1048,9 @@ def main() -> None:
                 continue
             session.forget(take)
             lane.forget(take)
-            api_stream.forget(take)
-            api_failed.pop(take, None)
+            for stream in streams:
+                stream.forget(take)
+            engine_failed.pop(take, None)
             close_take(take, takes_module.FAILED, reason)
         for take, _ in queued_retakes:
             events.send({"kind": "retake", "take": take, "failed": reason})
@@ -1032,10 +1078,10 @@ def main() -> None:
         settle()
 
     def conclude(take: str) -> None:
-        """A stopped take whose phrases are all back: delivered, or failed when the API failed it."""
+        """A stopped take whose phrases are all back: delivered, or failed when its engine failed it."""
         if (take == recorder.take and recorder.recording) or lane.pending(take):
             return
-        reason = api_failed.pop(take, None)
+        reason = engine_failed.pop(take, None)
         lane.close(take)
         if reason is None:
             deliver(take)
@@ -1043,17 +1089,17 @@ def main() -> None:
             close_take(take, takes_module.FAILED, reason)
 
     def heard(phrase: remote.Phrase) -> None:
-        """A phrase back from the API (or from this Mac standing in), in the order it was spoken."""
+        """A phrase back from its engine elsewhere (or from this Mac standing in), in the order it was spoken."""
         take = phrase.take
         lane.done(phrase)
         if take not in open_takes:
             return
         recording_it = take == recorder.take and recorder.recording
         if phrase.error:
-            if take not in api_failed:
-                api_failed[take] = phrase.error
+            if take not in engine_failed:
+                engine_failed[take] = phrase.error
                 tell(phrase.error)
-        elif phrase.text and take not in api_failed:
+        elif phrase.text and take not in engine_failed:
             started, last_speech, closed = phrase.meta
             speech.decode_ms = (phrase.answered_at - phrase.sent_at) * 1000
             speech.audio_s = len(phrase.audio) / seg.SAMPLE_RATE
@@ -1115,7 +1161,7 @@ def main() -> None:
                         slot = control.get_nowait()
                     except queue.Empty:
                         break
-                    if slot is speech_slot and slot.changing():
+                    if slot is speech_slot and slot.key and slot.changing():  # the engine leaving ends its phrase
                         session.finish()
                         stable.reset()
                     if slot.apply() and slot is speech_slot:
@@ -1160,6 +1206,7 @@ def main() -> None:
             elif block is RESTART:
                 fail_takes("The engine restarted")
                 takes.close()
+                swift.discard()
                 events.send({"kind": "restart"})
                 os._exit(0)
             elif block is CANCEL:
@@ -1170,7 +1217,8 @@ def main() -> None:
                     dictations.pop(cancelled, None)
                     open_takes.remove(cancelled)
                     lane.forget(cancelled)
-                    api_stream.forget(cancelled)
+                    for stream in streams:
+                        stream.forget(cancelled)
                 work.done()
                 discarding.clear()
             elif isinstance(block, Job):
@@ -1203,6 +1251,7 @@ def main() -> None:
         pass
     fail_takes("Iridium Live quit")
     takes.close()
+    swift.discard()
     os._exit(0)
 
 

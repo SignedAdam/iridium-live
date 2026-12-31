@@ -4,13 +4,13 @@ import CoreMedia
 import Speech
 
 final class SpeechAnalyzerEngine: TranscriptionEngine, @unchecked Sendable {
-    let id = EngineID.appleSpeechAnalyzer
+    let id = EngineID.apple
     let displayName = "Apple Speech (On-Device)"
     let supportsDiarization = false
     let isLocal = true
 
     func transcribe(fileURL: URL, options: TranscriptionOptions, progress: @Sendable @escaping (Double) -> Void) async throws -> RawTranscript {
-        let locale = await Self.bestLocale(for: options.languageHint)
+        let locale = try await Self.bestLocale(for: options.languageHint)
 
         let transcriber = SpeechTranscriber(
             locale: locale,
@@ -68,7 +68,9 @@ final class SpeechAnalyzerEngine: TranscriptionEngine, @unchecked Sendable {
         return RawTranscript(words: words, speakerSegments: nil, language: locale.identifier)
     }
 
-    static func bestLocale(for hint: String?) async -> Locale {
+    /// Apple's locale for the language, in another region when it has not that one. Throws for a language it does not
+    /// know: transcribed in any other it would be nonsense.
+    static func bestLocale(for hint: String?) async throws -> Locale {
         let desired = Locale(identifier: hint ?? "en-US")
         let supported = await SpeechTranscriber.supportedLocales
         if supported.isEmpty { return desired }
@@ -80,6 +82,7 @@ final class SpeechAnalyzerEngine: TranscriptionEngine, @unchecked Sendable {
         }) {
             return sameLanguage
         }
-        return supported.first(where: { $0.language.languageCode?.identifier == "en" }) ?? supported[0]
+        let name = Locale(identifier: "en").localizedString(forIdentifier: desired.identifier) ?? desired.identifier
+        throw AudioError("Apple speech does not know \(name)")
     }
 }

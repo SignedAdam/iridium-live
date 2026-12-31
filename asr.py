@@ -6,9 +6,15 @@ import time
 from pathlib import Path
 
 import downloads
+import tinyasr
 
 PARAKEET_REPO = "mlx-community/parakeet-tdt-0.6b-v3"
 MODELS = {"phonon-2": "FermionResearch/Phonon-2", "parakeet": PARAKEET_REPO}
+
+
+def repo(key: str) -> str | None:
+    """Where the weights of a local engine come from; None when no local engine has that name."""
+    return tinyasr.REPO if tinyasr.language(key) else MODELS.get(key)
 
 
 def _parakeet_module():
@@ -40,6 +46,9 @@ def _wrap(model, path, key: str, decode: dict, seconds: float):
 
 
 def ensure(key: str, report) -> None:
+    if tinyasr.language(key):
+        tinyasr.ensure(key, report)
+        return
     if key == "phonon-2":
         from fermion._speech import fetch
         from fermion.transcribe import _resolve
@@ -91,6 +100,8 @@ def _parakeet_weights(directory: Path, cache_dir: Path):
 
 
 def load(key: str, cache_dir: Path):
+    if tinyasr.language(key):
+        return tinyasr.load(key, cache_dir)
     import mlx.core as mx
 
     started = time.perf_counter()

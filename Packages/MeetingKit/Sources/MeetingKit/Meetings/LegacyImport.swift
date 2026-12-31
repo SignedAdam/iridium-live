@@ -24,7 +24,7 @@ enum LegacyImport {
                 folderName: row.folderName,
                 hasMic: row.hasMic,
                 hasSystem: row.hasSystem,
-                engineID: row.engineID,
+                engineID: row.engineID.map(EngineID.migrated),
                 state: Meeting.State(rawValue: row.state) ?? .none,
                 error: row.error,
                 createdAt: row.createdAt,

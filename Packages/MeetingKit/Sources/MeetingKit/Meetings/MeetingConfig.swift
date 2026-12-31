@@ -10,8 +10,12 @@ public struct MeetingConfig: Sendable {
     public var autoTranscribe: Bool
     /// Run the live transcript while recording.
     public var liveTranscript: Bool
-    public var summaryProvider: String
-    public var summaryModel: String
+    /// Summary and chat.
+    public var analysis: AIModelChoice
+    /// Corrects each new transcript before the summary; nil leaves transcripts as heard.
+    public var correction: AIModelChoice?
+    public var correctionInstructions: String
+    public var pythonTranscriber: PythonTranscriber
     public var hasKey: @Sendable (String) -> Bool
     public var key: @Sendable (String) -> String?
 
@@ -23,8 +27,10 @@ public struct MeetingConfig: Sendable {
         microphoneUID: String?,
         autoTranscribe: Bool,
         liveTranscript: Bool,
-        summaryProvider: String,
-        summaryModel: String,
+        analysis: AIModelChoice,
+        correction: AIModelChoice?,
+        correctionInstructions: String,
+        pythonTranscriber: @escaping PythonTranscriber,
         hasKey: @escaping @Sendable (String) -> Bool,
         key: @escaping @Sendable (String) -> String?
     ) {
@@ -35,8 +41,10 @@ public struct MeetingConfig: Sendable {
         self.microphoneUID = microphoneUID
         self.autoTranscribe = autoTranscribe
         self.liveTranscript = liveTranscript
-        self.summaryProvider = summaryProvider
-        self.summaryModel = summaryModel
+        self.analysis = analysis
+        self.correction = correction
+        self.correctionInstructions = correctionInstructions
+        self.pythonTranscriber = pythonTranscriber
         self.hasKey = hasKey
         self.key = key
     }

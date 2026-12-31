@@ -55,11 +55,25 @@ final class LiveStreamTranscriber: @unchecked Sendable {
     }
 
     func run(locale: Locale, onUpdate: @escaping Update) async throws {
+        try await Self.analyze(buffers, locale: locale) { result in
+            let base = self.timelineOffset
+            let start = result.range.start.seconds
+            let end = result.range.end.seconds
+            guard start.isFinite else { return }
+            onUpdate(String(result.text.characters), Self.words(in: result.text, base: base),
+                     base + start, base + (end.isFinite ? end : start), result.isFinal)
+        }
+    }
+
+    /// Feeds `buffers` to on-device speech with volatile results until they end, then finalizes. A cancelled task
+    /// stops at once instead.
+    static func analyze(_ buffers: AsyncStream<AVAudioPCMBuffer>, locale: Locale, options: SpeechAnalyzer.Options? = nil,
+                        onResult: @escaping @Sendable (SpeechTranscriber.Result) -> Void) async throws {
         let transcriber = SpeechTranscriber(locale: locale,
                                             transcriptionOptions: [],
                                             reportingOptions: [.volatileResults, .fastResults],
                                             attributeOptions: [.audioTimeRange])
-        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
             throw AudioError("No audio format is available for on-device speech recognition.")
         }
@@ -67,22 +81,19 @@ final class LiveStreamTranscriber: @unchecked Sendable {
         try await analyzer.start(inputSequence: analyzerInput)
 
         let results = Task {
-            for try await result in transcriber.results {
-                let base = self.timelineOffset
-                let start = result.range.start.seconds
-                let end = result.range.end.seconds
-                guard start.isFinite else { continue }
-                onUpdate(String(result.text.characters), Self.words(in: result.text, base: base),
-                         base + start, base + (end.isFinite ? end : start), result.isFinal)
-            }
+            for try await result in transcriber.results { onResult(result) }
         }
 
         var converter: AVAudioConverter?
         for await buffer in buffers {
+            if buffer.format == format {
+                feed.yield(AnalyzerInput(buffer: buffer))
+                continue
+            }
             if converter?.inputFormat != buffer.format {
                 converter = AVAudioConverter(from: buffer.format, to: format)
             }
-            guard let converter, let converted = Self.convert(buffer, with: converter, to: format) else { continue }
+            guard let converter, let converted = convert(buffer, with: converter, to: format) else { continue }
             feed.yield(AnalyzerInput(buffer: converted))
         }
         feed.finish()

@@ -25,8 +25,10 @@ public struct SpeakerTurn: Codable, Equatable, Sendable, Identifiable {
     public var text: String
     public var words: [TranscriptWord]
     public var styles: [TextStyleRun]?
+    /// What speech recognition heard, kept once AI correction rewrote `text`.
+    public var heard: String?
 
-    public init(id: UUID = UUID(), speakerID: String, speakerName: String? = nil, start: TimeInterval, end: TimeInterval, text: String, words: [TranscriptWord], styles: [TextStyleRun]? = nil) {
+    public init(id: UUID = UUID(), speakerID: String, speakerName: String? = nil, start: TimeInterval, end: TimeInterval, text: String, words: [TranscriptWord], styles: [TextStyleRun]? = nil, heard: String? = nil) {
         self.id = id
         self.speakerID = speakerID
         self.speakerName = speakerName
@@ -35,6 +37,7 @@ public struct SpeakerTurn: Codable, Equatable, Sendable, Identifiable {
         self.text = text
         self.words = words
         self.styles = styles
+        self.heard = heard
     }
 
     public var displayName: String { speakerName ?? speakerID }
@@ -91,4 +94,15 @@ public struct Transcript: Codable, Equatable, Sendable {
 
     public var duration: TimeInterval { turns.last?.end ?? 0 }
     public var wordCount: Int { turns.reduce(0) { $0 + $1.words.count } }
+}
+
+extension Transcript {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(turns: c.decode([SpeakerTurn].self, forKey: .turns),
+                      language: c.decodeIfPresent(String.self, forKey: .language),
+                      engineID: EngineID.migrated(c.decode(String.self, forKey: .engineID)),
+                      createdAt: c.decode(Date.self, forKey: .createdAt),
+                      speakerNames: c.decode([String: String].self, forKey: .speakerNames))
+    }
 }

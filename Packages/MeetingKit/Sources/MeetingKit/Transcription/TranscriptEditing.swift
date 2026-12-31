@@ -51,6 +51,9 @@ extension Transcript {
     }
 
     private static func append(_ turn: SpeakerTurn, to last: inout SpeakerTurn) {
+        if last.heard != nil || turn.heard != nil {
+            last.heard = [last.heard ?? last.text, turn.heard ?? turn.text].filter { !$0.isEmpty }.joined(separator: " ")
+        }
         let separator = last.text.isEmpty || turn.text.isEmpty ? "" : " "
         let offset = (last.text + separator).utf16.count
         let shifted = (turn.styles ?? []).map {

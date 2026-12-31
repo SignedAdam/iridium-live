@@ -65,8 +65,8 @@ class RealtimeTest(unittest.TestCase):
 
         client = remote.Client(self.endpoint, timeout_s=3.0)
         self.addCleanup(client.close)
-        lane = remote.Lane(client, emit, notice=self.notices.append, **options)
-        return lane, remote.Speech(lane, live=self.stream), wait_for
+        lane = remote.Lane(emit, notice=self.notices.append, **options)
+        return lane, remote.Speech(lane, client, live=self.stream, partials=True), wait_for
 
     def test_session_update_append_commit_completed(self):
         self.stream.configure("parakeet")
@@ -184,7 +184,7 @@ class RealtimeTest(unittest.TestCase):
         lane, speech, wait_for = self.lane()
         endpoint = remote.Endpoint(self.stub.base.replace("/v1", "/nowhere"))
         self.stream.endpoint = endpoint
-        lane.client.endpoint = remote.Endpoint(self.stub.base)
+        speech.client.endpoint = remote.Endpoint(self.stub.base)
         with mock.patch.object(realtime, "OPEN_PAUSE_S", 0.01):
             self.stream.begin()
             speech.submit(tone(1), "take", (1.0, 0.0, 0.0))

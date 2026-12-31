@@ -87,7 +87,7 @@ public final class LiveTranscriptModel {
             guard SpeechTranscriber.isAvailable else {
                 throw AudioError("On-device speech recognition isn't available on this Mac.")
             }
-            let locale = await SpeechAnalyzerEngine.bestLocale(for: languageHint)
+            let locale = try await SpeechAnalyzerEngine.bestLocale(for: languageHint)
             let probe = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [probe]) {
                 if session == id, case .preparing = status { status = .preparing("Downloading the speech model…") }
@@ -119,6 +119,7 @@ public final class LiveTranscriptModel {
             }
             if session == id, !Task.isCancelled { status = .ended }
         } catch {
+            streams.forEach { $0.finish() } // the meeting goes on: nothing may pile up for a transcript that is not made
             guard session == id, !Task.isCancelled else { return }
             status = .unavailable("Live transcript unavailable: \(error.localizedDescription)")
         }

@@ -49,10 +49,10 @@ private struct InstructionsEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Cleanup instructions")
+            Text("Correction instructions")
                 .font(tiktok(15, "Medium"))
                 .foregroundStyle(.white.opacity(0.95))
-            Text("Extra rules for AI cleanup.")
+            Text("Extra rules for AI correction of dictation and meeting transcripts.")
                 .font(tiktok(12))
                 .foregroundStyle(.white.opacity(0.78))
                 .fixedSize(horizontal: false, vertical: true)

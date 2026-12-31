@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import MeetingKit
 
 struct SavedModel: Codable, Hashable, Identifiable {
     var modelID: String
@@ -31,7 +32,7 @@ struct Settings: Codable, Equatable {
     enum SpeechMode: String, Codable { case live, afterStop = "after-stop" }
     enum ApiProvider: String, Codable { case albastar, custom }
 
-    var speechModel = "phonon-2"
+    var speechModel = EngineID.phonon2
     /// The API (Settings, Provider): Albastar, or any OpenAI-compatible base URL with its own key.
     var apiProvider = ApiProvider.albastar
     var apiCustomBase = ""
@@ -54,7 +55,7 @@ struct Settings: Codable, Equatable {
     var cleanupQuotes = false
     var cleanupFailure = CleanupFailure.raw
     var cleanupRetries = 3
-    var cleanupTimeoutS: [String: Double] = ["groq": 2.5, "openrouter": 2.5, "api": 4]
+    var cleanupTimeoutS: [String: Double] = ["groq": 2.5, "openrouter": 2.5, "anthropic": 4, "api": 4]
     var openRouterModels = SavedModel.starters
     var openRouterRecent = SavedModel.starters.map(\.id)
     var captionsShown = true
@@ -72,8 +73,8 @@ struct Settings: Codable, Equatable {
     var controlHidden = false
     var controlHiddenUntil: Date? = nil
     var compactControl = false
-    var meetingEngine = "apple.speechanalyzer"
-    var meetingLanguage = "en-US"
+    var meetingEngine = EngineID.apple
+    var language = "en-US"
     var meetingMic = true
     var meetingSystem = true
     var meetingMicrophone: String?
@@ -84,33 +85,41 @@ struct Settings: Codable, Equatable {
     var notesFiling = true
 
     static let albastarBase = "https://api.albastov.com/v1"
-    static let speechModels = [("phonon-2", "Phonon-2 · this Mac"), ("parakeet", "Parakeet · this Mac"),
-                               ("api", "API · Provider above")]
-    static let cleanupProviders: [(id: String, name: String, models: [(String, String)])] = [
+    /// The providers of AI correction and analysis; `api` is Settings, Provider, where `auto` lets the API pick the model.
+    static let aiProviders: [(id: String, name: String, models: [(String, String)])] = [
         ("groq", "Groq", [("qwen/qwen3.8-27b", "Qwen3.8 27B"), ("openai/gpt-oss-120b", "GPT-OSS 120B"),
                           ("openai/gpt-oss-20b", "GPT-OSS 20B")]),
         ("openrouter", "OpenRouter", []),
-        ("api", "API", []), // the provider of Settings, Provider; `auto` lets it pick the model
+        ("anthropic", "Anthropic", [("claude-haiku-5-5", "Claude Haiku 5.5"), ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+                                    ("claude-opus-5-5", "Claude Opus 5.5"), ("claude-fable-5-2", "Claude Fable 5.2"),
+                                    ("claude-opus-4-8", "Claude Opus 4.8")]),
+        ("api", "API", []),
     ]
-    static let meetingLanguages = [("en-US", "English (US)"), ("en-GB", "English (UK)"), ("sv-SE", "Swedish"),
-                                   ("de-DE", "German"), ("fr-FR", "French"), ("es-ES", "Spanish"),
-                                   ("it-IT", "Italian"), ("nl-NL", "Dutch"), ("pt-BR", "Portuguese"),
-                                   ("da-DK", "Danish"), ("nb-NO", "Norwegian"), ("fi-FI", "Finnish"),
-                                   ("pl-PL", "Polish"), ("ja-JP", "Japanese"), ("zh-CN", "Chinese")]
-    static let summaryProviders: [(id: String, name: String, models: [(String, String)])] = [
-        ("openrouter", "OpenRouter", []),
-        ("anthropic", "Anthropic", [("claude-opus-4-8", "Claude Opus 4.8")]),
-    ]
+    /// Analysis reads whole meetings, so on these providers it starts on a stronger model than the first, which is fast
+    /// for correction.
+    private static let analysisDefaults = ["anthropic": "claude-opus-4-8"]
+    static let languages = [("en-US", "English (US)"), ("en-GB", "English (UK)"), ("sv-SE", "Swedish"),
+                            ("de-DE", "German"), ("fr-FR", "French"), ("es-ES", "Spanish"),
+                            ("it-IT", "Italian"), ("nl-NL", "Dutch"), ("pt-BR", "Portuguese"),
+                            ("da-DK", "Danish"), ("nb-NO", "Norwegian"), ("fi-FI", "Finnish"),
+                            ("pl-PL", "Polish"), ("ja-JP", "Japanese"), ("zh-CN", "Chinese")]
+    /// What TinyASR knows besides those, by name.
+    private static let tinyASRLanguages: [(String, String)] = """
+        af am ar as az ba be bg bn bs ckb cs el et fa gu he hi hr hu hy id is ka kk km kmr kn ko ky lo lt lv mk ml mn \
+        mr ms my nn or pa ro ru si sk sl sq sr ta te tg th tk tr tt uk ur uz vi yue zh-TW
+        """.split(separator: " ").map { code in
+            (String(code), Locale(identifier: "en").localizedString(forIdentifier: String(code)) ?? String(code))
+        }.sorted { $0.1 < $1.1 }
     static let captionFonts = ["TikTok Sans", "SF Pro", "SF Pro Rounded", "New York", "Menlo"]
     static let idleChoices = [(5, "5 min"), (15, "15 min"), (30, "30 min"), (60, "1 h"), (120, "2 h"), (360, "6 h")]
 
-    func cleanupModels(on provider: String) -> [(String, String)] {
-        guard provider == "openrouter" else { return Self.cleanupProviders.first { $0.id == provider }?.models ?? [] }
-        return openRouterModels.map { ($0.id, $0.title) }
+    func aiModels(on provider: String) -> [(String, String)] {
+        guard provider == "openrouter" else { return Self.aiProviders.first { $0.id == provider }?.models ?? [] }
+        return savedModelsByRecency.map { ($0.id, $0.title) }
     }
 
     static func modelName(provider: String, model: String) -> String {
-        if let name = cleanupProviders.first(where: { $0.id == provider })?.models.first(where: { $0.0 == model })?.1 {
+        if let name = aiProviders.first(where: { $0.id == provider })?.models.first(where: { $0.0 == model })?.1 {
             return name
         }
         let parts = model.split(separator: "@", maxSplits: 1).map(String.init)
@@ -123,32 +132,26 @@ struct Settings: Codable, Equatable {
         get {
             // an id from the API's GET /models, `auto` until one is picked
             if cleanupProvider == "api" { return cleanupModels[apiModelKey] ?? "auto" }
-            let offered = cleanupModels(on: cleanupProvider)
+            let offered = aiModels(on: cleanupProvider)
             if let picked = cleanupModels[cleanupProvider], offered.contains(where: { $0.0 == picked }) { return picked }
             return cleanupProvider == "openrouter" ? (openRouterRecent.first ?? offered.first?.0 ?? "") : offered.first?.0 ?? ""
         }
         set { cleanupModels[cleanupProvider == "api" ? apiModelKey : cleanupProvider] = newValue }
     }
 
-    func summaryModels(on provider: String) -> [(String, String)] {
-        guard provider == "openrouter" else { return Self.summaryProviders.first { $0.id == provider }?.models ?? [] }
-        return savedModelsByRecency.map { ($0.id, $0.title) }
-    }
-
     var summaryModel: String {
         get {
-            let offered = summaryModels(on: summaryProvider)
+            if summaryProvider == "api" { return summaryModels[apiModelKey] ?? "auto" }
+            let offered = aiModels(on: summaryProvider)
             if let picked = summaryModels[summaryProvider], offered.contains(where: { $0.0 == picked }) { return picked }
             if summaryProvider == "openrouter" {
                 if let cleanup = cleanupModels["openrouter"], !cleanup.isEmpty { return cleanup }
                 return openRouterRecent.first ?? offered.first?.0 ?? ""
             }
-            return offered.first?.0 ?? ""
+            return Self.analysisDefaults[summaryProvider] ?? offered.first?.0 ?? ""
         }
-        set { summaryModels[summaryProvider] = newValue }
+        set { summaryModels[summaryProvider == "api" ? apiModelKey : summaryProvider] = newValue }
     }
-
-    var summaryKey: String { summaryProvider == "anthropic" ? "anthropic" : "openrouter" }
 
     var savedModelsByRecency: [SavedModel] {
         let order = Dictionary(uniqueKeysWithValues: openRouterRecent.enumerated().map { ($1, $0) })
@@ -179,7 +182,7 @@ struct Settings: Codable, Equatable {
         "timeout \(cleanupTimeoutS[cleanupProvider] ?? 2.5)"
     }
 
-    /// The cleanup model chosen per provider preset: the custom provider's models are not ours.
+    /// The API's correction and analysis models are chosen per provider preset: the custom provider's models are not ours.
     private var apiModelKey: String { "api-\(apiProvider.rawValue)" }
 
     var apiBase: String {
@@ -192,8 +195,35 @@ struct Settings: Codable, Equatable {
 
     var apiKey: ApiKey { apiProvider == .albastar ? .citadel : .custom }
 
-    /// The key the cleanup provider is called with: the API provider's own, else the one named after the provider.
-    var cleanupKey: ApiKey { cleanupProvider == "api" ? apiKey : ApiKey.named(cleanupProvider) ?? .openRouter }
+    /// The key a provider is called with: the API provider's own for `api`, else the one named after the provider.
+    func aiKey(_ provider: String) -> ApiKey { provider == "api" ? apiKey : ApiKey.named(provider) ?? .openRouter }
+
+    var cleanupKey: ApiKey { aiKey(cleanupProvider) }
+
+    var summaryKey: ApiKey { aiKey(summaryProvider) }
+
+    /// The OpenAI-style base URL a provider is called at; `api` is Settings, Provider's.
+    func aiBase(_ provider: String) -> String {
+        switch provider {
+        case "groq": "https://api.groq.com/openai/v1"
+        case "anthropic": "https://api.anthropic.com/v1"
+        case "api": apiBase
+        default: "https://openrouter.ai/api/v1"
+        }
+    }
+
+    /// Summaries and chat of meetings.
+    var analysisChoice: AIModelChoice { aiChoice(summaryProvider, summaryModel) }
+
+    /// Each new meeting transcript is corrected with dictation's provider and model while AI correction is on.
+    var correctionChoice: AIModelChoice? { cleanupEnabled ? aiChoice(cleanupProvider, cleanupModel) : nil }
+
+    private func aiChoice(_ provider: String, _ model: String) -> AIModelChoice {
+        // a custom API without a base URL: the call fails at once and the key goes nowhere
+        let base = URL(string: aiBase(provider)) ?? URL(string: "about:blank")!
+        let name = provider == "api" ? apiName : Self.aiProviders.first { $0.id == provider }?.name ?? provider
+        return AIModelChoice(provider: provider, model: model, baseURL: base, keyID: aiKey(provider).id, name: name)
+    }
 
     /// How the status line names the provider: Albastar, or the custom base URL's host.
     var apiName: String {
@@ -205,18 +235,40 @@ struct Settings: Codable, Equatable {
         set { apiSpeechModels[apiProvider.rawValue] = newValue }
     }
 
-    /// The engine's name for the speech model: the API one depends on the mode.
+    /// The languages to pick from: TinyASR's too while it hears dictation or meetings, and always the picked one.
+    var languageOptions: [(String, String)] {
+        let tinyASR = speechModel == EngineID.tinyASR || meetingEngine == EngineID.tinyASR
+        return Self.languages + Self.tinyASRLanguages.filter { tinyASR || $0.0 == language }
+    }
+
+    /// The engine's name for the dictation engine: the API one depends on the mode, TinyASR's says the language.
     var speechEngine: String {
-        guard speechModel == "api" else { return speechModel }
+        guard speechModel == EngineID.api else { return Self.pythonEngine(speechModel, language: language) }
         return apiSpeechMode == .live ? "api-live" : "api"
     }
 
+    /// An engine as live.py and transcribe.py take it: TinyASR recognizes in the one language it is started with.
+    static func pythonEngine(_ id: String, language: String) -> String {
+        id == EngineID.tinyASR ? "\(id):\(language)" : id
+    }
+
     var apiCommand: String {
-        let config: [String: Any] = ["base": apiBase, "key_env": apiKey.variable, "name": apiName,
-                                     "model": apiSpeechModel, "timeout_s": apiSpeechTimeoutS,
-                                     "fallback": apiFallback.rawValue]
-        let data = (try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])) ?? Data("{}".utf8)
-        return "api " + String(decoding: data, as: UTF8.self)
+        var config = apiSpeech
+        config["fallback"] = apiFallback.rawValue
+        return "api " + Self.json(config)
+    }
+
+    /// The API's speech settings as transcribe.py takes them (`--api`): a meeting has no fallback.
+    var apiTranscribeConfig: String { Self.json(apiSpeech) }
+
+    private var apiSpeech: [String: Any] {
+        ["base": apiBase, "key_env": apiKey.variable, "name": apiName, "model": apiSpeechModel,
+         "timeout_s": apiSpeechTimeoutS]
+    }
+
+    private static func json(_ object: [String: Any]) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+        return String(decoding: data, as: UTF8.self)
     }
 
     static func knows(_ key: String) -> Bool { CodingKeys(stringValue: key) != nil }
@@ -231,7 +283,7 @@ extension Settings {
         func old<T: Decodable>(_ name: String) -> T? { try? legacy.decodeIfPresent(T.self, forKey: LegacyKey(name)) }
         // Vegeta became the API at Albastar, after stop over HTTP or live over Vegeta Live; its settings carry over
         let speech = value(.speechModel, fallback.speechModel)
-        speechModel = speech == "vegeta" || speech == "vegeta-live" ? "api" : speech
+        speechModel = speech == "vegeta" || speech == "vegeta-live" ? EngineID.api : speech
         apiProvider = value(.apiProvider, fallback.apiProvider)
         apiCustomBase = value(.apiCustomBase, fallback.apiCustomBase)
         apiSpeechMode = value(.apiSpeechMode, speech == "vegeta" ? .afterStop : fallback.apiSpeechMode)
@@ -245,7 +297,8 @@ extension Settings {
         cleanupEnabled = value(.cleanupEnabled, fallback.cleanupEnabled)
         let provider = value(.cleanupProvider, fallback.cleanupProvider)
         let migrated = provider == "vegeta" || provider == "vegeta-live" ? "api" : provider
-        cleanupProvider = Settings.cleanupProviders.contains { $0.id == migrated } ? migrated : fallback.cleanupProvider
+        cleanupProvider = Settings.aiProviders.contains { $0.id == migrated } ? migrated : fallback.cleanupProvider
+        cleanupModels = value(.cleanupModels, fallback.cleanupModels)
         cleanupInstructions = value(.cleanupInstructions, fallback.cleanupInstructions)
         cleanupPolish = value(.cleanupPolish, fallback.cleanupPolish)
         cleanupBenchmark = value(.cleanupBenchmark, fallback.cleanupBenchmark)
@@ -257,6 +310,7 @@ extension Settings {
         cleanupRetries = value(.cleanupRetries, fallback.cleanupRetries)
         cleanupTimeoutS = value(.cleanupTimeoutS, fallback.cleanupTimeoutS)
         if cleanupTimeoutS["api"] == nil { cleanupTimeoutS["api"] = cleanupTimeoutS["vegeta"] ?? 4 }
+        if cleanupTimeoutS["anthropic"] == nil { cleanupTimeoutS["anthropic"] = fallback.cleanupTimeoutS["anthropic"] }
         openRouterModels = value(.openRouterModels, fallback.openRouterModels)
         openRouterRecent = value(.openRouterRecent, fallback.openRouterRecent)
         captionsShown = value(.captionsShown, fallback.captionsShown)
@@ -274,15 +328,15 @@ extension Settings {
         controlHidden = value(.controlHidden, fallback.controlHidden)
         controlHiddenUntil = value(.controlHiddenUntil, fallback.controlHiddenUntil)
         compactControl = value(.compactControl, fallback.compactControl)
-        meetingEngine = value(.meetingEngine, fallback.meetingEngine)
-        meetingLanguage = value(.meetingLanguage, fallback.meetingLanguage)
+        meetingEngine = EngineID.migrated(value(.meetingEngine, fallback.meetingEngine))
+        language = value(.language, old("meetingLanguage") ?? fallback.language)
         meetingMic = value(.meetingMic, fallback.meetingMic)
         meetingSystem = value(.meetingSystem, fallback.meetingSystem)
         meetingMicrophone = (try? saved.decodeIfPresent(String.self, forKey: .meetingMicrophone)) ?? nil
         meetingAutoTranscribe = value(.meetingAutoTranscribe, fallback.meetingAutoTranscribe)
         meetingLiveTranscript = value(.meetingLiveTranscript, fallback.meetingLiveTranscript)
         let summary = value(.summaryProvider, fallback.summaryProvider)
-        summaryProvider = Settings.summaryProviders.contains { $0.id == summary } ? summary : fallback.summaryProvider
+        summaryProvider = Settings.aiProviders.contains { $0.id == summary } ? summary : fallback.summaryProvider
         summaryModels = value(.summaryModels, fallback.summaryModels)
         notesFiling = value(.notesFiling, fallback.notesFiling)
     }

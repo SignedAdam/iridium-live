@@ -140,6 +140,7 @@ private struct MeetingPaneBody: View {
                 VStack(spacing: 2) {
                     ForEach(meetings.meetings.prefix(4)) { meeting in
                         RecentRow(meeting: meeting, progress: meetings.progress[meeting.id],
+                                  correcting: meetings.correcting.contains(meeting.id),
                                   open: { model.openMeetings(meeting.id) })
                     }
                 }
@@ -173,11 +174,12 @@ private struct MeetingPaneBody: View {
     private var engineNote: String {
         let option = EngineFactory.options.first { $0.id == model.settings.meetingEngine }
         guard let option else { return "" }
+        let name = option.id == EngineID.api ? model.settings.apiName : option.name
         guard model.settings.meetingAutoTranscribe else {
-            return "Meetings are saved without a transcript. Transcribe them with \(option.name) when you want."
+            return "Meetings are saved without a transcript. Transcribe them with \(name) when you want."
         }
-        return option.local ? "\(option.name) writes the transcript on this Mac when the meeting ends."
-            : "\(option.name) writes the transcript in the cloud when the meeting ends."
+        return option.local ? "\(name) writes the transcript on this Mac when the meeting ends."
+            : "\(name) writes the transcript in the cloud when the meeting ends."
     }
 
     private var notice: String? {
@@ -210,8 +212,11 @@ private struct MeetingPaneBody: View {
                     .foregroundStyle(.white.opacity(0.75))
             } else if meeting.state == .running {
                 Text("Transcribing").font(tiktok(11)).foregroundStyle(.white.opacity(0.75))
+            } else if meetings.correcting.contains(meeting.id) {
+                Text("Correcting").font(tiktok(11)).foregroundStyle(.white.opacity(0.75))
             } else if meeting.state == .none {
-                TranscribeControl(title: "Transcribe", meeting: meeting, meetings: meetings).fixedSize()
+                TranscribeControl(title: "Transcribe", meeting: meeting, meetings: meetings, api: model.settings.apiKey)
+                    .fixedSize()
             }
             Button("Open") { model.openMeetings(meeting.id) }.buttonStyle(GlassButton()).fixedSize()
         }
@@ -406,6 +411,7 @@ private struct OtherName: View {
 private struct RecentRow: View {
     let meeting: Meeting
     let progress: Double?
+    let correcting: Bool
     let open: () -> Void
     @State private var hovering = false
 
@@ -452,7 +458,7 @@ private struct RecentRow: View {
         case .failed: return "Failed"
         case .running: return "Transcribing"
         case .none: return "Not transcribed"
-        case .done: return formatTimecode(meeting.duration, includeHours: meeting.duration >= 3600)
+        case .done: return correcting ? "Correcting" : formatTimecode(meeting.duration, includeHours: meeting.duration >= 3600)
         }
     }
 }

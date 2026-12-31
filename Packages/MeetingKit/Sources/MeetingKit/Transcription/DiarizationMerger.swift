@@ -136,7 +136,7 @@ public enum DiarizationMerger {
         (seg.start + seg.end) / 2
     }
 
-    static func joinWords(_ words: [TranscriptWord]) -> String {
+    public static func joinWords(_ words: [TranscriptWord]) -> String {
         var result = ""
         let noLeadingSpace = Set<Character>([".", ",", "!", "?", ";", ":", ")", "]", "}", "'", "’", "”", "%"])
         for word in words {

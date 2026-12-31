@@ -10,6 +10,12 @@ public struct TranscriptionOptions: Sendable {
         self.diarize = diarize
         self.maxSpeakers = maxSpeakers
     }
+
+    /// The hint's language alone ("en" for "en-US"): ElevenLabs and AssemblyAI refuse region tags.
+    public var languageCode: String? {
+        guard let hint = languageHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty else { return nil }
+        return Locale(identifier: hint).language.languageCode?.identifier ?? hint
+    }
 }
 
 public struct RawTranscript: Sendable, Equatable {
@@ -53,9 +59,26 @@ public protocol TranscriptionEngine: Sendable {
 }
 
 public enum EngineID {
-    public static let appleSpeechAnalyzer = "apple.speechanalyzer"
-    public static let parakeetLocal = "fluidaudio.parakeet"
-    public static let elevenLabs = "cloud.elevenlabs"
-    public static let assemblyAI = "cloud.assemblyai"
-    public static let deepgram = "cloud.deepgram"
+    public static let apple = "apple"
+    public static let phonon2 = "phonon-2"
+    public static let parakeet = "parakeet"
+    public static let tinyASR = "tinyasr"
+    public static let api = "api"
+    public static let elevenLabs = "elevenlabs"
+    public static let elevenLabsV3 = "elevenlabs-v3"
+    public static let assemblyAI = "assemblyai"
+    public static let deepgram = "deepgram"
+
+    /// The id an earlier version stored, as the id above; any other id comes back unchanged.
+    public static func migrated(_ id: String) -> String {
+        switch id {
+        case "apple.speechanalyzer": return apple
+        case "fluidaudio.parakeet": return parakeet
+        case "cloud.elevenlabs": return elevenLabs
+        case "cloud.elevenlabs.v3": return elevenLabsV3
+        case "cloud.assemblyai": return assemblyAI
+        case "cloud.deepgram": return deepgram
+        default: return id
+        }
+    }
 }

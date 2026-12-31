@@ -81,4 +81,22 @@ public protocol IntelligenceProvider: Sendable {
     var displayName: String { get }
     func summarize(transcript: Transcript, context: String?) async throws -> MeetingSummary
     func chat(history: [ChatMessage], transcript: Transcript) async throws -> String
+    func complete(system: String, user: String, maxTokens: Int) async throws -> String
+}
+
+/// The JSON object in a model's answer, without the Markdown code fence some models wrap it in.
+func extractJSONObject(from text: String) -> String? {
+    var stripped = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if stripped.hasPrefix("```") {
+        if let firstNewline = stripped.firstIndex(of: "\n") {
+            stripped = String(stripped[stripped.index(after: firstNewline)...])
+        }
+        if let fenceRange = stripped.range(of: "```", options: .backwards) {
+            stripped = String(stripped[stripped.startIndex..<fenceRange.lowerBound])
+        }
+        stripped = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    guard let open = stripped.firstIndex(of: "{"),
+          let close = stripped.lastIndex(of: "}"), open < close else { return nil }
+    return String(stripped[open...close])
 }

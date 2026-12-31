@@ -34,6 +34,12 @@ struct EngineEvent: Sendable {
     /// `models`: the API's model ids for the cleanup picker (`auto` first when it has it), and the base they are of.
     let models: [String]
     let base: String?
+    /// `speech`: what live.py asks of Swift speech recognition (`file`, `open`, `audio`, `commit`, `drop`), the request it
+    /// is about, the engine, and a stream's audio as base64 16 kHz mono int16.
+    let op: String?
+    let request: Int?
+    let engine: String?
+    let pcm: String?
 
     init?(line: String) {
         guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
@@ -71,6 +77,10 @@ struct EngineEvent: Sendable {
         kept = object["kept"] as? Bool ?? true
         models = object["models"] as? [String] ?? []
         base = object["base"] as? String
+        op = object["op"] as? String
+        request = object["request"] as? Int
+        engine = object["engine"] as? String
+        pcm = object["pcm"] as? String
     }
 
     /// Where a `take` event stands: recording, captured, done, empty, failed or discarded.
@@ -99,8 +109,10 @@ func jsonString(_ text: String) -> String {
 
 @MainActor
 final class Engine {
-    static let log = FileManager.default.homeDirectoryForCurrentUser
+    nonisolated static let log = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/Iridium Live/engine.log")
+    /// What transcribe.py says on stderr while it transcribes a meeting.
+    nonisolated static let transcribeLog = log.deletingLastPathComponent().appendingPathComponent("transcribe.log")
 
     var onRestart: () -> Void = {}
     private let command: [String]
@@ -127,7 +139,7 @@ final class Engine {
         process.currentDirectoryURL = directory
         process.standardInput = commands
         process.standardOutput = events
-        if isatty(STDERR_FILENO) == 0, let log = Self.openLog() { process.standardError = log }
+        if isatty(STDERR_FILENO) == 0, let log = Self.openLog(Self.log) { process.standardError = log }
         try process.run()
         self.process = process
         self.commands = commands
@@ -153,15 +165,16 @@ final class Engine {
     func send(_ command: String) {
         try? commands.fileHandleForWriting.write(contentsOf: Data((command + "\n").utf8))
         let words = command.split(separator: " ", maxSplits: 2).map(String.init)
-        let said = switch words.first {
+        let said: String? = switch words.first {
         case "instructions", "context": "\(words[0]) (\(command.count - words[0].count) characters)"
         case "rewrite", "retake": words.prefix(2).joined(separator: " ")
+        case "speech": words.count == 3 && words[2].hasPrefix("{\"caption\"") ? nil : words.prefix(2).joined(separator: " ")
         default: command
         }
-        EventLog.shared.add("→ engine: \(said)")
+        if let said { EventLog.shared.add("→ engine: \(said)") }
     }
 
-    private static func openLog() -> FileHandle? {
+    nonisolated static func openLog(_ log: URL) -> FileHandle? {
         let files = FileManager.default
         try? files.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let size = (try? files.attributesOfItem(atPath: log.path))?[.size] as? Int, size > 5 << 20 {

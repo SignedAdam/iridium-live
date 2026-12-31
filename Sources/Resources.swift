@@ -7,6 +7,8 @@ enum AppResources {
 
     static var engineScript: URL { directory.appendingPathComponent("live.py") }
 
+    static var transcribeScript: URL { directory.appendingPathComponent("transcribe.py") }
+
     static var font: URL { directory.appendingPathComponent("TikTokSans.ttf") }
 
     static var uv: URL? {
@@ -23,6 +25,13 @@ enum AppResources {
         guard let uv else { return nil }
         return [uv.path, "run", "--quiet", "--script", engineScript.path, "--asr", asr]
             + (wav.map { ["--wav", $0] } ?? [])
+    }
+
+    /// A meeting's file through a Python engine (Phonon-2, Parakeet, TinyASR or the API with `api`, its `--api` settings).
+    static func transcribeCommand(asr: String, api: String?, file: URL) -> [String]? {
+        guard let uv else { return nil }
+        return [uv.path, "run", "--quiet", "--script", transcribeScript.path, "--asr", asr]
+            + (api.map { ["--api", $0] } ?? []) + [file.path]
     }
 
     static func engineEnvironment() -> [String: String] {

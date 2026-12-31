@@ -27,17 +27,26 @@ MainActor.assumeIsolated {
     let usage = UsageLog(directory: support)
     model.history = history.load()
     let meetings = MeetingsModel(root: support.appendingPathComponent("Meetings")) {
-        MeetingConfig(engineID: model.settings.meetingEngine,
-                      languageHint: model.settings.meetingLanguage,
-                      recordMic: model.settings.meetingMic,
-                      recordSystem: model.settings.meetingSystem,
-                      microphoneUID: model.settings.meetingMicrophone,
-                      autoTranscribe: model.settings.meetingAutoTranscribe,
-                      liveTranscript: model.settings.meetingLiveTranscript,
-                      summaryProvider: model.settings.summaryProvider,
-                      summaryModel: model.settings.summaryModel,
-                      hasKey: { Keychain.shared.stored().contains($0) },
-                      key: { Keychain.shared.values()[$0] })
+        let settings = model.settings
+        let api = settings.apiTranscribeConfig
+        let language = settings.language
+        return MeetingConfig(engineID: settings.meetingEngine,
+                             languageHint: settings.language,
+                             recordMic: settings.meetingMic,
+                             recordSystem: settings.meetingSystem,
+                             microphoneUID: settings.meetingMicrophone,
+                             autoTranscribe: settings.meetingAutoTranscribe,
+                             liveTranscript: settings.meetingLiveTranscript,
+                             analysis: settings.analysisChoice,
+                             correction: settings.correctionChoice,
+                             correctionInstructions: settings.cleanupInstructions,
+                             pythonTranscriber: { engine, file, progress in
+                                 try await FileTranscriber.transcribe(asr: Settings.pythonEngine(engine, language: language),
+                                                                      api: engine == EngineID.api ? api : nil,
+                                                                      file: file, progress: progress)
+                             },
+                             hasKey: { Keychain.shared.stored().contains($0) },
+                             key: { Keychain.shared.values()[$0] })
     }
     model.meetings = meetings
     let notes = NotesEditor(model: model, library: library)
@@ -95,10 +104,20 @@ MainActor.assumeIsolated {
         OnboardingPanel.show(on: screen)
     }
 
+    let bridge = SpeechBridge(language: { model.settings.language })
     let engine: Engine
     do {
         guard let command = AppResources.engineCommand(asr: model.settings.speechEngine, wav: wav) else {
             FileHandle.standardError.write(Data("uv was not found: install it from https://docs.astral.sh/uv\n".utf8))
+            let alert = NSAlert()
+            alert.messageText = "Iridium Live needs uv"
+            alert.informativeText = "uv runs the speech engine. Install it from https://docs.astral.sh/uv, then open Iridium Live again."
+            alert.addButton(withTitle: "Open the uv website")
+            alert.addButton(withTitle: "Quit")
+            app.activate()
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.open(URL(string: "https://docs.astral.sh/uv/getting-started/installation/")!)
+            }
             exit(1)
         }
         engine = try Engine(command: command, environment: AppResources.engineEnvironment(),
@@ -323,6 +342,7 @@ MainActor.assumeIsolated {
                 if !event.pending { idle.arm(after: model.idleUnloadMinutes) }
             case "asr": model.speech = event.status
             case "notice": model.show(notice: event.text)
+            case "speech": bridge.handle(event)
             default: break
             }
         }
@@ -330,6 +350,19 @@ MainActor.assumeIsolated {
         FileHandle.standardError.write(Data("could not start the engine: \(error)\n".utf8))
         exit(1)
     }
+    bridge.send = { engine.send($0) }
+    let prepareApple = { (settings: Settings) in
+        guard settings.speechModel == EngineID.apple else { return }
+        let language = settings.language
+        Task { @MainActor in
+            do {
+                try await AppleSpeechStream.prepare(languageHint: language)
+            } catch {
+                model.show(notice: "Apple speech is not ready: \(error.localizedDescription)")
+            }
+        }
+    }
+    prepareApple(model.settings)
 
     let takes = { (settings: Settings) in
         engine.send("takes \(settings.saveAudio ? "keep" : "drop") \(recordings.path)")
@@ -351,6 +384,7 @@ MainActor.assumeIsolated {
     }
     configure()
     engine.onRestart = {
+        bridge.reset()
         EventLog.shared.add("the engine restarted")
         model.ready = false
         model.engineStalled = false
@@ -382,7 +416,7 @@ MainActor.assumeIsolated {
             return
         }
         let heard = entry.raw ?? entry.text
-        guard !heard.isEmpty, model.settings.cleanupEnabled else { return model.show(notice: "Turn on AI cleanup to retry") }
+        guard !heard.isEmpty, model.settings.cleanupEnabled else { return model.show(notice: "Turn on AI correction to retry") }
         model.retrying.insert(entry.id)
         engine.send("rewrite retry-\(entry.id.uuidString) " + jsonString(heard))
     }
@@ -466,6 +500,7 @@ MainActor.assumeIsolated {
             if new.apiBase != old.apiBase || new.apiKey.id != old.apiKey.id { engine.send("models") }
         }
         if new.speechEngine != old.speechEngine { engine.send("asr \(new.speechEngine)") }
+        if new.speechModel != old.speechModel || new.language != old.language { prepareApple(new) }
         if new.cleanupInstructions != old.cleanupInstructions { engine.send("instructions " + jsonString(new.cleanupInstructions)) }
         if new.cleanupPolish != old.cleanupPolish { engine.send(new.cleanupPolish ? "polish on" : "polish off") }
         if new.cleanupBenchmark != old.cleanupBenchmark { engine.send(new.cleanupBenchmark ? "benchmark on" : "benchmark off") }

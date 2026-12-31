@@ -19,6 +19,8 @@ public struct Meeting: Codable, Identifiable, Equatable, Sendable {
     public var summary: MeetingSummary?
     public var chat: [ChatMessage]
     public var speakerNames: [String: String]
+    /// The model that corrected the transcript; nil while the transcript is as heard.
+    public var correctedBy: String?
 
     public init(
         id: UUID = UUID(),
@@ -36,7 +38,8 @@ public struct Meeting: Codable, Identifiable, Equatable, Sendable {
         transcript: Transcript? = nil,
         summary: MeetingSummary? = nil,
         chat: [ChatMessage] = [],
-        speakerNames: [String: String] = [:]
+        speakerNames: [String: String] = [:],
+        correctedBy: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -54,6 +57,7 @@ public struct Meeting: Codable, Identifiable, Equatable, Sendable {
         self.summary = summary
         self.chat = chat
         self.speakerNames = speakerNames
+        self.correctedBy = correctedBy
     }
 
     public var resolvedTranscript: Transcript? {
@@ -89,6 +93,31 @@ public struct Meeting: Codable, Identifiable, Equatable, Sendable {
             folderName: finished.folder.lastPathComponent,
             hasMic: m.stream(.mic)?.segments.isEmpty == false,
             hasSystem: m.stream(.system)?.segments.isEmpty == false
+        )
+    }
+}
+
+extension Meeting {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            id: c.decode(UUID.self, forKey: .id),
+            title: c.decode(String.self, forKey: .title),
+            startedAt: c.decode(Date.self, forKey: .startedAt),
+            duration: c.decode(TimeInterval.self, forKey: .duration),
+            folderName: c.decode(String.self, forKey: .folderName),
+            hasMic: c.decode(Bool.self, forKey: .hasMic),
+            hasSystem: c.decode(Bool.self, forKey: .hasSystem),
+            engineID: c.decodeIfPresent(String.self, forKey: .engineID).map(EngineID.migrated),
+            state: c.decode(State.self, forKey: .state),
+            error: c.decodeIfPresent(String.self, forKey: .error),
+            createdAt: c.decode(Date.self, forKey: .createdAt),
+            isArchived: c.decode(Bool.self, forKey: .isArchived),
+            transcript: c.decodeIfPresent(Transcript.self, forKey: .transcript),
+            summary: c.decodeIfPresent(MeetingSummary.self, forKey: .summary),
+            chat: c.decode([ChatMessage].self, forKey: .chat),
+            speakerNames: c.decode([String: String].self, forKey: .speakerNames),
+            correctedBy: c.decodeIfPresent(String.self, forKey: .correctedBy)
         )
     }
 }

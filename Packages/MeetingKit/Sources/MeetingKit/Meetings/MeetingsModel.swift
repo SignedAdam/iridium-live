@@ -14,6 +14,7 @@ public final class MeetingsModel {
     public var lastSavedID: UUID?
     public private(set) var progress: [UUID: Double] = [:]
     public private(set) var slow: Set<UUID> = []
+    public private(set) var correcting: Set<UUID> = []
     public private(set) var summarizing: Set<UUID> = []
     public private(set) var chatting: Set<UUID> = []
     public private(set) var inputDevices: [AudioInputDevice] = AudioDeviceEnumerator.inputDevices()
@@ -23,7 +24,11 @@ public final class MeetingsModel {
     public var isRecording: Bool { coordinator.isRecording }
     public var canSummarize: Bool {
         let c = config()
-        return c.hasKey(c.summaryProvider == "anthropic" ? "anthropic" : "openrouter")
+        return c.hasKey(c.analysis.keyID)
+    }
+    public var canCorrect: Bool {
+        let c = config()
+        return c.correction.map { c.hasKey($0.keyID) } ?? false
     }
 
     @ObservationIgnored private let store: MeetingStore
@@ -146,7 +151,7 @@ public final class MeetingsModel {
 
         var c = config()
         if let engineID { c.engineID = engineID }
-        let requested = c.engineID
+        let requested = EngineID.migrated(c.engineID)
         let engine = EngineFactory.resolvedEngine(for: c)
         let options = TranscriptionOptions(languageHint: c.languageHint, diarize: true)
         let folder = store.folder(meeting)
@@ -179,7 +184,7 @@ public final class MeetingsModel {
             do {
                 let manifest = try ManifestStore.read(from: folder)
                 var pipeline = TranscriptionPipeline()
-                if engine.isLocal, !engine.supportsDiarization {
+                if !engine.supportsDiarization {
                     pipeline.systemDiarizer = FluidAudioDiarizer()
                 }
                 let transcript = try await pipeline.transcribe(
@@ -189,13 +194,15 @@ public final class MeetingsModel {
                 if Task.isCancelled { return }
                 self.update(id) {
                     $0.transcript = transcript
+                    $0.correctedBy = nil
                     $0.state = .done
                     $0.error = nil
                 }
+                self.progress[id] = nil
                 self.applyLiveOtherName(to: id)
-                if IntelligenceFactory.provider(for: self.config()) != nil {
-                    await self.summarizeMeeting(id)
-                }
+                await self.correctMeeting(id)
+                if Task.isCancelled { return }
+                await self.summarizeMeeting(id)
             } catch is CancellationError {
             } catch {
                 if Task.isCancelled { return }
@@ -220,12 +227,41 @@ public final class MeetingsModel {
         }
     }
 
+    public func correct(_ id: UUID) {
+        guard !correcting.contains(id) else { return }
+        Task { await correctMeeting(id) }
+    }
+
+    private func correctMeeting(_ id: UUID) async {
+        let c = config()
+        guard let choice = c.correction,
+              let provider = IntelligenceFactory.provider(for: choice, key: c.key),
+              let meeting = meeting(id),
+              let transcript = meeting.resolvedTranscript, !transcript.turns.isEmpty else { return }
+        correcting.insert(id)
+        defer { correcting.remove(id) }
+        do {
+            let corrector = TranscriptCorrector(provider: provider, instructions: c.correctionInstructions)
+            let changes = try await corrector.changes(for: transcript)
+            update(id) {
+                guard var current = $0.transcript, current.createdAt == transcript.createdAt else { return }
+                current.apply(changes)
+                $0.transcript = current
+                $0.correctedBy = choice.model
+            }
+        } catch {
+            if Task.isCancelled { return }
+            lastError = "Correcting the transcript failed, so it stays as heard. \(error.localizedDescription)"
+        }
+    }
+
     public func summarize(_ id: UUID) {
         Task { await summarizeMeeting(id) }
     }
 
     private func summarizeMeeting(_ id: UUID) async {
-        guard let provider = IntelligenceFactory.provider(for: config()),
+        let c = config()
+        guard let provider = IntelligenceFactory.provider(for: c.analysis, key: c.key),
               let meeting = meeting(id),
               let transcript = meeting.resolvedTranscript, !transcript.turns.isEmpty else { return }
         summarizing.insert(id)
@@ -243,7 +279,8 @@ public final class MeetingsModel {
     }
 
     private func runChat(_ text: String, to id: UUID) async {
-        guard let provider = IntelligenceFactory.provider(for: config()),
+        let c = config()
+        guard let provider = IntelligenceFactory.provider(for: c.analysis, key: c.key),
               let meeting = meeting(id),
               let transcript = meeting.resolvedTranscript else { return }
         var history = meeting.chat

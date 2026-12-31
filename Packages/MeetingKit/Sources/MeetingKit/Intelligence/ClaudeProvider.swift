@@ -51,11 +51,12 @@ public final class ClaudeProvider: IntelligenceProvider, @unchecked Sendable {
         let userContent = Self.truncate(transcript.labelledText, to: Self.transcriptCharLimit)
         let text = try await sendMessages(
             system: system,
-            messages: [ELClaudeMessage(role: "user", content: userContent)]
+            messages: [ELClaudeMessage(role: "user", content: userContent)],
+            maxTokens: Self.maxTokens
         )
 
         guard
-            let json = Self.extractJSONObject(from: text),
+            let json = extractJSONObject(from: text),
             let data = json.data(using: .utf8),
             let payload = try? JSONDecoder().decode(ELClaudeSummaryPayload.self, from: data)
         else {
@@ -89,13 +90,20 @@ public final class ClaudeProvider: IntelligenceProvider, @unchecked Sendable {
             ELClaudeMessage(role: $0.role == .assistant ? "assistant" : "user", content: $0.text)
         }
 
-        return try await sendMessages(system: system, messages: messages)
+        return try await sendMessages(system: system, messages: messages, maxTokens: Self.maxTokens)
     }
 
-    private func sendMessages(system: String, messages: [ELClaudeMessage]) async throws -> String {
+    public func complete(system: String, user: String, maxTokens: Int) async throws -> String {
+        try requireKey()
+        return try await sendMessages(system: system,
+                                      messages: [ELClaudeMessage(role: "user", content: user)],
+                                      maxTokens: maxTokens)
+    }
+
+    private func sendMessages(system: String, messages: [ELClaudeMessage], maxTokens: Int) async throws -> String {
         let body = ELClaudeRequest(
             model: model,
-            maxTokens: Self.maxTokens,
+            maxTokens: maxTokens,
             system: system,
             messages: messages
         )
@@ -161,29 +169,6 @@ public final class ClaudeProvider: IntelligenceProvider, @unchecked Sendable {
         guard text.count > limit else { return text }
         let end = text.index(text.startIndex, offsetBy: limit)
         return String(text[text.startIndex..<end]) + "\n…[transcript truncated]"
-    }
-
-    private static func extractJSONObject(from text: String) -> String? {
-        var stripped = text.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if stripped.hasPrefix("```") {
-            if let firstNewline = stripped.firstIndex(of: "\n") {
-                stripped = String(stripped[stripped.index(after: firstNewline)...])
-            }
-            if let fenceRange = stripped.range(of: "```", options: .backwards) {
-                stripped = String(stripped[stripped.startIndex..<fenceRange.lowerBound])
-            }
-            stripped = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        guard
-            let open = stripped.firstIndex(of: "{"),
-            let close = stripped.lastIndex(of: "}"),
-            open < close
-        else {
-            return nil
-        }
-        return String(stripped[open...close])
     }
 }
 

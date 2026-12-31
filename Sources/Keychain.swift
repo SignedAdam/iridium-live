@@ -80,10 +80,11 @@ struct ApiKey: Identifiable, Sendable {
     static let citadel = ApiKey(id: "citadel", name: "Albastar", variable: "CITADEL_API_KEY", site: "admin.albastov.com")
     /// The key of a custom OpenAI-compatible provider (Settings, Provider).
     static let custom = ApiKey(id: "custom", name: "Custom API", variable: "CUSTOM_API_KEY", site: "the provider's key")
-    static let cleanup = [groq, openRouter, citadel]
+    static let cleanup = [groq, openRouter, anthropic, citadel]
     static let engine = cleanup + [custom]
-    static let meeting = [elevenLabs, assemblyAI, deepgram, anthropic]
-    static let all = engine + meeting
+    /// The cloud speech engines, called from Swift for dictation and meetings.
+    static let speech = [elevenLabs, assemblyAI, deepgram]
+    static let all = engine + speech
 
     static func named(_ id: String) -> ApiKey? { all.first { $0.id == id } }
 }

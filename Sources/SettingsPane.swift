@@ -16,7 +16,8 @@ struct SettingsPane: View {
                 VStack(alignment: .leading, spacing: 14) {
                     provider(proxy)
                     speech(proxy)
-                    cleanup(proxy)
+                    correction(proxy)
+                    analysis(proxy)
                     meetings
                     typing
                     hotkeys
@@ -36,7 +37,8 @@ struct SettingsPane: View {
         .foregroundStyle(.white.opacity(0.88))
     }
 
-    /// The API speech (Model: API) and cleanup (Provider: API) talk to: Albastar, or any OpenAI-compatible base URL.
+    /// The API behind the API engine and the API provider of AI correction and analysis: Albastar, or any
+    /// OpenAI-compatible base URL.
     @ViewBuilder
     private func provider(_ proxy: ScrollViewProxy) -> some View {
         let custom = model.settings.apiProvider == .custom
@@ -61,13 +63,20 @@ struct SettingsPane: View {
 
     @ViewBuilder
     private func speech(_ proxy: ScrollViewProxy) -> some View {
-        let api = model.settings.speechModel == "api"
-        let fallback = model.settings.apiFallback == .local
-        let afterStop = model.settings.apiSpeechMode == .afterStop
+        let settings = model.settings
+        let dictation = EngineFactory.options.first { $0.id == settings.speechModel }
+        let meeting = EngineFactory.options.first { $0.id == settings.meetingEngine }
+        let api = settings.speechModel == EngineID.api
+        let fallback = settings.apiFallback == .local
+        let afterStop = settings.apiSpeechMode == .afterStop
+        let dictationKey = dictation?.key.flatMap(ApiKey.named)
+        let meetingKey = meeting?.key.flatMap(ApiKey.named)
+        // Apple, TinyASR and the cloud engines read the language, and so does the meeting's live transcript, which is Apple
+        let language = [dictation, meeting].contains { $0?.runsInPython == false || $0?.id == EngineID.tinyASR }
+            || settings.meetingLiveTranscript
         Section("Speech") {
-            Row("Model", detail: api ? "At \(model.settings.apiName), nothing loaded on this Mac" : status(model.speech),
-                alert: model.speech.state == "error") {
-                GlassMenu(selection: $model.settings.speechModel, options: Settings.speechModels).frame(width: 170)
+            Row("Dictation engine", detail: dictation.flatMap(dictationDetail), alert: model.speech.state == "error") {
+                EngineMenu(selection: $model.settings.speechModel, api: settings.apiKey).frame(width: 190)
             }
             if api {
                 Row("When", detail: afterStop ? "The whole recording is sent when you stop"
@@ -76,12 +85,13 @@ struct SettingsPane: View {
                     Segments(selection: $model.settings.apiSpeechMode,
                              options: [(Settings.SpeechMode.live, "Live"), (.afterStop, "After stop")])
                 }
-                Row("Speech model", detail: model.settings.apiSpeechModel.isEmpty ? "Needed" : nil,
-                    alert: model.settings.apiSpeechModel.isEmpty, inset: 14) {
-                    ModelField(id: $model.settings.apiSpeechModel, placeholder: "whisper-1")
-                }
+                .transition(.opacity)
+                apiSpeechModelRow
+            }
+            if let dictationKey { keyRow(dictationKey) }
+            if api || dictation?.runsInPython == false {
                 Row("When it fails",
-                    detail: !afterStop
+                    detail: api && !afterStop
                         ? (fallback ? "The rest of that recording goes over HTTP, then Phonon-2 on this Mac"
                                     : "The rest of that recording goes over HTTP, else it waits in History, with Retry")
                         : (fallback ? "Phonon-2 on this Mac takes over that recording"
@@ -91,8 +101,45 @@ struct SettingsPane: View {
                 }
                 .transition(.opacity)
             }
+            Break().containerValue(\.sectionBreak, true)
+            Row("Meeting engine", detail: meeting.map { MeetingEngines.line($0, api: settings.apiKey) }) {
+                EngineMenu(selection: $model.settings.meetingEngine, api: settings.apiKey).frame(width: 190)
+            }
+            if settings.meetingEngine == EngineID.api, !api { apiSpeechModelRow }
+            if let meetingKey, meetingKey.id != dictationKey?.id { keyRow(meetingKey) }
+            if language {
+                Break().containerValue(\.sectionBreak, true)
+                Row("Language") {
+                    GlassMenu(selection: $model.settings.language, options: settings.languageOptions).frame(width: 150)
+                }
+                .transition(.opacity)
+            }
         }
-        .animation(.easeOut(duration: 0.2), value: api)
+        .animation(.easeOut(duration: 0.2), value: settings.speechModel)
+        .animation(.easeOut(duration: 0.2), value: settings.meetingEngine)
+        .animation(.easeOut(duration: 0.2), value: language)
+    }
+
+    private func dictationDetail(_ option: EngineOption) -> String? {
+        if option.id == EngineID.api { return "At \(model.settings.apiName), nothing loaded on this Mac" }
+        if option.runsInPython || model.speech.state == "error" { return status(model.speech) }
+        return option.id == EngineID.apple ? "On this Mac, with captions while you speak"
+                                           : "Each phrase goes to \(option.name), no captions while you speak"
+    }
+
+    private var apiSpeechModelRow: some View {
+        Row("Speech model", detail: model.settings.apiSpeechModel.isEmpty ? "Needed" : nil,
+            alert: model.settings.apiSpeechModel.isEmpty, inset: 14) {
+            ModelField(id: $model.settings.apiSpeechModel, placeholder: "whisper-1")
+        }
+        .transition(.opacity)
+    }
+
+    private func keyRow(_ key: ApiKey) -> some View {
+        Row("\(key.name) key", detail: keyDetail(key), alert: !held(key), inset: 14) {
+            KeyControl(key: key, editing: $editingKey)
+        }
+        .transition(.opacity)
     }
 
     private func missingKey(_ key: ApiKey, _ proxy: ScrollViewProxy) -> some View {
@@ -108,16 +155,14 @@ struct SettingsPane: View {
     }
 
     @ViewBuilder
-    private func cleanup(_ proxy: ScrollViewProxy) -> some View {
+    private func correction(_ proxy: ScrollViewProxy) -> some View {
         let provider = model.settings.cleanupProvider
-        let openRouter = provider == "openrouter"
-        let api = provider == "api"
-        let key = api ? model.settings.apiKey : openRouter ? ApiKey.openRouter : ApiKey.groq
+        let key = model.settings.cleanupKey
         let saved = model.settings.savedModelsByRecency
         let recent = Array(saved.prefix(3))
         let others = Array(saved.dropFirst(3))
-        Section("AI cleanup") {
-            Row("Clean up dictation",
+        Section("AI correction") {
+            Row("Correct dictation and meeting transcripts",
                 detail: model.settings.cleanupEnabled ? status(model.cleanup, lastMs: model.lastCleanupMs,
                                                                served: model.lastCleanupServed) : nil,
                 alert: model.cleanup.state == "error") {
@@ -126,10 +171,10 @@ struct SettingsPane: View {
             Group {
                 Row("Provider") {
                     GlassMenu(selection: $model.settings.cleanupProvider,
-                              options: Settings.cleanupProviders.map { ($0.id, $0.name) }).frame(width: 170)
+                              options: Settings.aiProviders.map { ($0.id, $0.name) }).frame(width: 170)
                 }
-                if Setup.shared.keys[key.id] != true { missingKey(key, proxy) }
-                if openRouter {
+                if !held(key) { missingKey(key, proxy) }
+                if provider == "openrouter" {
                     ForEach(recent) { item in
                         ModelRow(item: item, chosen: item.id == model.settings.cleanupModel) { choose(item) }
                             .transition(.opacity)
@@ -139,31 +184,15 @@ struct SettingsPane: View {
                         Spacer(minLength: 0)
                         Button("Manage models", action: model.onManageModels).buttonStyle(GlassButton())
                     }
-                } else if api {
-                    Row("Model", detail: apiModelsDetail, alert: apiModelsDetail != nil, inset: 14) {
-                        let ids = ApiModels.shared.base == model.settings.apiBase ? ApiModels.shared.ids : []
-                        if ids.isEmpty {
-                            ModelField(id: $model.settings.cleanupModel, placeholder: "auto")
-                        } else {
-                            // a provider without `auto` has no Auto: the default then waits for a pick
-                            let picked = model.settings.cleanupModel
-                            let current = picked == "auto" && !ids.contains("auto") ? "" : picked
-                            GlassMenu(selection: $model.settings.cleanupModel,
-                                      options: (ids.contains(current) || current.isEmpty ? ids : [current] + ids)
-                                          .map { ($0, $0 == "auto" ? "Auto" : $0) },
-                                      label: current.isEmpty ? "Choose" : nil)
-                                .frame(width: 180)
-                        }
-                    }
-                    .task(id: model.pane == .settings) {
-                        if model.pane == .settings { model.onListApiModels() }
-                    }
+                } else if provider == "api" {
+                    apiModelRow($model.settings.cleanupModel)
                 } else {
                     Row("Model", inset: 14) {
-                        let options = model.settings.cleanupModels(on: "groq")
+                        let options = model.settings.aiModels(on: provider)
+                        let name = Settings.aiProviders.first { $0.id == provider }?.name ?? provider
                         GlassDropdown(selection: $model.settings.cleanupModel, options: options) { id in
-                            AnyView(ModelStatsCard(name: options.first { $0.0 == id }?.1 ?? id, providerName: "Groq",
-                                                   stats: ModelStats(provider: "groq", model: id), history: model.history))
+                            AnyView(ModelStatsCard(name: options.first { $0.0 == id }?.1 ?? id, providerName: name,
+                                                   stats: ModelStats(provider: provider, model: id), history: model.history))
                         }
                         .frame(width: 180)
                     }
@@ -192,11 +221,11 @@ struct SettingsPane: View {
                 Row("Add quotes") {
                     GlassSwitch(isOn: $model.settings.cleanupQuotes)
                 }
-                Row("Clean up full recording on stop") {
+                Row("Correct the whole recording on stop") {
                     GlassSwitch(isOn: $model.settings.cleanupPolish)
                 }
                 Break().containerValue(\.sectionBreak, true)
-                Row("When cleanup fails") {
+                Row("When correction fails") {
                     GlassMenu(selection: $model.settings.cleanupFailure,
                               options: [(.retry, "Retry"), (.notify, "Fail and notify"), (.raw, "Insert raw")])
                         .frame(width: 160)
@@ -222,23 +251,53 @@ struct SettingsPane: View {
     }
 
     @ViewBuilder
-    private var meetings: some View {
-        let engine = EngineFactory.options.first { $0.id == model.settings.meetingEngine }
-        let engineKey = engine?.key.flatMap { ApiKey.named($0) }
-        let summaryKey = ApiKey.named(model.settings.summaryKey)
-        Section("Meetings") {
-            Row("Engine", detail: engine.map { MeetingEngines.line($0) }) {
-                EngineMenu(selection: $model.settings.meetingEngine).frame(width: 190)
+    private func analysis(_ proxy: ScrollViewProxy) -> some View {
+        let provider = model.settings.summaryProvider
+        let key = model.settings.summaryKey
+        Section("Analysis") {
+            Row("Provider", detail: "Meeting summaries, action items and chat") {
+                GlassMenu(selection: $model.settings.summaryProvider,
+                          options: Settings.aiProviders.map { ($0.id, $0.name) }).frame(width: 170)
             }
-            if let engineKey {
-                Row("\(engineKey.name) key", detail: keyDetail(engineKey), alert: !held(engineKey), inset: 14) {
-                    KeyControl(key: engineKey, editing: $editingKey)
+            if !held(key) { missingKey(key, proxy) }
+            if provider == "api" {
+                apiModelRow($model.settings.summaryModel)
+            } else {
+                Row("Model", inset: 14) {
+                    GlassMenu(selection: $model.settings.summaryModel, options: model.settings.aiModels(on: provider))
+                        .frame(width: 190)
                 }
-                .transition(.opacity)
             }
-            Row("Language") {
-                GlassMenu(selection: $model.settings.meetingLanguage, options: Settings.meetingLanguages).frame(width: 150)
+        }
+        .animation(.easeOut(duration: 0.2), value: provider)
+    }
+
+    /// A model of the API in Settings, Provider: picked from its `GET /models`, typed in when that list did not come.
+    private func apiModelRow(_ selection: Binding<String>) -> some View {
+        let detail = apiModelsDetail(selection.wrappedValue)
+        return Row("Model", detail: detail, alert: detail != nil, inset: 14) {
+            let ids = ApiModels.shared.base == model.settings.apiBase ? ApiModels.shared.ids : []
+            if ids.isEmpty {
+                ModelField(id: selection, placeholder: "auto")
+            } else {
+                // a provider without `auto` has no Auto: the default then waits for a pick
+                let picked = selection.wrappedValue
+                let current = picked == "auto" && !ids.contains("auto") ? "" : picked
+                GlassMenu(selection: selection,
+                          options: (ids.contains(current) || current.isEmpty ? ids : [current] + ids)
+                              .map { ($0, $0 == "auto" ? "Auto" : $0) },
+                          label: current.isEmpty ? "Choose" : nil)
+                    .frame(width: 180)
             }
+        }
+        .task(id: model.pane == .settings) {
+            if model.pane == .settings { model.onListApiModels() }
+        }
+    }
+
+    @ViewBuilder
+    private var meetings: some View {
+        Section("Meetings") {
             Row("When it ends", detail: model.settings.meetingAutoTranscribe
                 ? nil : "The recording waits until you press Transcribe") {
                 Segments(selection: $model.settings.meetingAutoTranscribe,
@@ -260,25 +319,9 @@ struct SettingsPane: View {
             Row("System audio", detail: "Records the other side") {
                 GlassSwitch(isOn: $model.settings.meetingSystem)
             }
-            Break().containerValue(\.sectionBreak, true)
-            Row("Summaries") {
-                Segments(selection: $model.settings.summaryProvider,
-                         options: Settings.summaryProviders.map { ($0.id, $0.name) })
-            }
-            Row("Model", inset: 14) {
-                GlassMenu(selection: $model.settings.summaryModel,
-                          options: model.settings.summaryModels(on: model.settings.summaryProvider)).frame(width: 190)
-            }
-            if let summaryKey {
-                Row("\(summaryKey.name) key", detail: keyDetail(summaryKey), alert: !held(summaryKey), inset: 14) {
-                    KeyControl(key: summaryKey, editing: $editingKey)
-                }
-            }
         }
         .animation(.easeOut(duration: 0.2), value: model.settings.meetingMic)
         .animation(.easeOut(duration: 0.2), value: model.settings.meetingAutoTranscribe)
-        .animation(.easeOut(duration: 0.2), value: model.settings.meetingEngine)
-        .animation(.easeOut(duration: 0.2), value: model.settings.summaryProvider)
     }
 
     private func held(_ key: ApiKey) -> Bool { Setup.shared.keys[key.id] == true }
@@ -492,11 +535,10 @@ struct SettingsPane: View {
         }
     }
 
-    /// Why the API cleanup model needs attention: its model list did not come, or no model is picked.
-    private var apiModelsDetail: String? {
+    /// Why an API model needs attention: the API's model list did not come, or no model is picked.
+    private func apiModelsDetail(_ picked: String) -> String? {
         let models = ApiModels.shared
         let listed = models.base == model.settings.apiBase
-        let picked = model.settings.cleanupModel
         if listed, let problem = models.problem { return problem }
         if picked.isEmpty || (listed && picked == "auto" && !models.ids.isEmpty && !models.ids.contains("auto")) {
             return "Needed"
@@ -750,6 +792,7 @@ private struct ModelMenu: View {
 
 private struct EngineMenu: View {
     @Binding var selection: String
+    let api: ApiKey
     @State private var rect = MeetingRect()
     @State private var hovering = false
 
@@ -774,7 +817,7 @@ private struct EngineMenu: View {
     }
 
     private func open() {
-        let items = MeetingEngines.settingsItems(selected: selection) { selection = $0 }
+        let items = MeetingEngines.settingsItems(selected: selection, api: api) { selection = $0 }
         if let frame = rect.screenRect {
             MenuPanel.show(items, under: frame)
         } else {

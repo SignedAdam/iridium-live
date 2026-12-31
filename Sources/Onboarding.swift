@@ -86,7 +86,7 @@ private struct OnboardingView: View {
                     Button("Allow", action: setup.askForAccessibility).buttonStyle(PanelButton(prominent: true))
                 }
             }
-            Step(title: "AI cleanup", detail: keysDetail, done: hasCleanupKey, optional: true) {
+            Step(title: "AI correction", detail: keysDetail, done: hasCleanupKey, optional: true) {
                 if !hasCleanupKey {
                     Button(keysLater ? "Set up now" : "Set up later") {
                         withAnimation(.easeOut(duration: 0.2)) { keysLater.toggle() }
@@ -147,7 +147,7 @@ private struct OnboardingView: View {
         let held = ApiKey.cleanup.filter { setup.keys[$0.id] == true }.map(\.name)
         if !held.isEmpty { return "\(held.formatted(.list(type: .and))) ready." }
         return keysLater ? "Add keys later in Settings, Setup."
-                         : "A Groq, OpenRouter or Albastar key turns on AI cleanup."
+                         : "A Groq, OpenRouter, Anthropic or Albastar key turns on AI correction."
     }
 
     private var hasCleanupKey: Bool { ApiKey.cleanup.contains { setup.keys[$0.id] == true } }

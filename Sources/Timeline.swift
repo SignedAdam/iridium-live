@@ -1,4 +1,5 @@
 import SwiftUI
+@preconcurrency import MeetingKit
 
 struct PhraseTiming: Codable, Equatable, Sendable {
     struct Cleanup: Codable, Equatable, Sendable {
@@ -41,7 +42,7 @@ struct PhraseTiming: Codable, Equatable, Sendable {
             self.served = served
         }
 
-        var providerName: String { Settings.cleanupProviders.first { $0.id == provider }?.name ?? provider }
+        var providerName: String { Settings.aiProviders.first { $0.id == provider }?.name ?? provider }
         var modelName: String { Settings.modelName(provider: provider, model: model) }
     }
 
@@ -49,7 +50,8 @@ struct PhraseTiming: Codable, Equatable, Sendable {
     var endpointMs: Double
     var queueMs: Double
     var decodeMs: Double
-    /// Where the phrase was transcribed when not on this Mac: "api" or "api-live", and `decodeMs` is the round trip.
+    /// Where the phrase was transcribed when not by the model on this Mac: "api", "api-live" or the id of a Swift engine
+    /// (Apple, the cloud engines), and `decodeMs` is the round trip.
     var via: String?
     var cleanup: Cleanup?
     var totalMs: Double
@@ -185,7 +187,8 @@ struct PhraseTimeline: View {
         var steps = [Step(id: "pause", label: "End of speech", ms: timing.endpointMs, shade: 0.22)]
         if timing.queueMs >= 1 { steps.append(Step(id: "wait", label: "Waiting", ms: timing.queueMs, shade: 0.12)) }
         let transcribed = ["api": "API round trip", "api-live": "API live round trip"]
-        steps.append(Step(id: "transcribe", label: timing.via.flatMap { transcribed[$0] } ?? "Transcribing",
+        let label = timing.via.map { transcribed[$0] ?? "Transcribing with \(EngineFactory.name(for: $0))" }
+        steps.append(Step(id: "transcribe", label: label ?? "Transcribing",
                           ms: timing.decodeMs, shade: 0.5))
         guard let cleanup = timing.cleanup else { return steps }
         if let error = cleanup.error {

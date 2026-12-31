@@ -76,8 +76,8 @@ public final class AssemblyAIEngine: TranscriptionEngine, @unchecked Sendable {
             payload.speakers_expected = maxSpeakers
         }
 
-        if let hint = options.languageHint, !hint.isEmpty {
-            payload.language_code = hint
+        if let code = options.languageCode {
+            payload.language_code = code
         } else {
             payload.language_detection = true
         }

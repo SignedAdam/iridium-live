@@ -6,6 +6,8 @@ Live (engine "api-live", realtime.py): phrases go over the realtime socket while
 cannot answer gives the socket up for the rest of the take, and that phrase and the rest go the HTTP way at once.
 A phrase the API fails either moves the rest of its take to Phonon-2 on this Mac (fallback "local") or fails the take
 (fallback "fail"); the next take tries the API again. The take's audio is on disk either way (takes.py).
+The app's Swift engines (bridge.py) go the same way: each Speech carries the client that transcribes its phrases,
+remote.Client here for the API or bridge.Client for a Swift engine, and one Lane keeps them in order and falls back.
 """
 from __future__ import annotations
 
@@ -184,6 +186,8 @@ def choices(ids: list[str]) -> list[str]:
 class Client:
     """`POST {base}/audio/transcriptions` over a few kept-alive connections, safe to call from several threads."""
 
+    engine = ENGINE  # who transcribed a phrase, as `via` names it
+
     def __init__(self, endpoint: Endpoint = api, model: str = "parakeet", timeout_s: float = 8.0):
         self.endpoint = endpoint
         self.model = model
@@ -191,6 +195,16 @@ class Client:
         self.idle: list[tuple[str, http.client.HTTPConnection]] = []
         self.closed = False
         self.lock = threading.Lock()
+
+    @property
+    def name(self) -> str:
+        return self.endpoint.name
+
+    def configure(self, model: str | None = None, timeout_s: float | None = None) -> None:
+        if model:
+            self.model = model
+        if timeout_s:
+            self.timeout_s = min(max(float(timeout_s), 1.0), 60.0)
 
     def transcribe(self, samples: np.ndarray) -> str:
         name = self.endpoint.name
@@ -312,13 +326,14 @@ class Partials:
 class Phrase:
     """One closed phrase on its way to text."""
 
-    def __init__(self, take: str | None, audio: np.ndarray, meta):
+    def __init__(self, take: str | None, audio: np.ndarray, meta, client=None, live=None):
         self.take, self.audio, self.meta = take, audio, meta
+        self.client = client  # who transcribes it: remote.Client (the API) or bridge.Client (a Swift engine)
+        self.live = live  # the stream it goes over first, if any
         self.text = ""
         self.error = ""
         self.local = False
-        self.live = None  # the realtime stream it goes over first, if any
-        self.via: str | None = ENGINE  # who transcribed it: "api", "api-live", or None for this Mac
+        self.via: str | None = None  # who transcribed it: the stream's or the client's engine, None for this Mac
         self.done = False
         self.dropped = False
         self.sent_at = 0.0
@@ -332,17 +347,15 @@ class Phrase:
 
 
 class Lane:
-    """Finals to the API, handed to `emit` in the order they were submitted, whatever order the answers come in."""
+    """Finals to the engines elsewhere (the API, the app's Swift engines), handed to `emit` in the order they were
+    submitted, whatever order the answers come in."""
 
-    def __init__(self, client: Client, emit, *, fallback: str = "local", load_local=None, release_local=None,
-                 notice=None):
-        self.client = client
+    def __init__(self, emit, *, fallback: str = "local", load_local=None, release_local=None, notice=None):
         self.emit = emit
         self.fallback = fallback
         self.load_local = load_local
         self.release_local = release_local or (lambda: None)
         self.notice = notice or (lambda text: None)
-        self.partials = Partials(client)
         self.lock = threading.Lock()
         self.order: list[Phrase] = []
         self.outstanding: dict[str | None, int] = {}
@@ -352,12 +365,7 @@ class Lane:
         self.local_jobs: queue.Queue = queue.Queue()
         threading.Thread(target=self._local_work, daemon=True).start()
 
-    def configure(self, model: str | None = None, timeout_s: float | None = None,
-                  fallback: str | None = None) -> None:
-        if model:
-            self.client.model = model
-        if timeout_s:
-            self.client.timeout_s = min(max(float(timeout_s), 1.0), 60.0)
+    def configure(self, fallback: str | None = None) -> None:
         if fallback in ("local", "fail"):
             self.fallback = fallback
 
@@ -373,9 +381,8 @@ class Lane:
         for phrase in held:
             self._start(phrase)
 
-    def submit(self, audio: np.ndarray, take: str | None, meta=None, live=None) -> Phrase:
-        phrase = Phrase(take, audio, meta)
-        phrase.live = live
+    def submit(self, audio: np.ndarray, take: str | None, meta, client, live=None) -> Phrase:
+        phrase = Phrase(take, audio, meta, client, live)
         with self.lock:
             self.outstanding[take] = self.outstanding.get(take, 0) + 1
             self.order.append(phrase)
@@ -398,7 +405,7 @@ class Lane:
             threading.Thread(target=self._remote, args=(phrase,), daemon=True).start()
 
     def troubled(self, take: str | None) -> bool:
-        """The API failed this take: it runs on this Mac or has failed, and gets no captions from the API."""
+        """Its engine failed this take: it runs on this Mac or has failed, and gets no captions from the engine."""
         with self.lock:
             return take in self.fallen or take in self.failed
 
@@ -430,7 +437,7 @@ class Lane:
         self.close(take)
 
     def close(self, take: str | None) -> None:
-        """The take is over: the next one tries the API again, and this Mac's model goes once no take needs it."""
+        """The take is over: the next one tries its engine again, and this Mac's model goes once no take needs it."""
         with self.lock:
             self.fallen.pop(take, None)
             self.failed.pop(take, None)
@@ -441,10 +448,10 @@ class Lane:
     def release(self) -> None:
         self.local_jobs.put(RELEASE)
 
-    def transcribe_now(self, audio: np.ndarray) -> str:
-        """Blocking, for a retake: the API over HTTP, else this Mac when the fallback is local."""
+    def transcribe_now(self, audio: np.ndarray, client) -> str:
+        """Blocking, for a retake: the client, else this Mac when the fallback is local."""
         try:
-            return self.client.transcribe(audio)
+            return client.transcribe(audio)
         except Unavailable as exc:
             if self.fallback != "local":
                 raise
@@ -459,25 +466,25 @@ class Lane:
 
     def _remote(self, phrase: Phrase) -> None:
         phrase.sent_at = time.time()
-        live = phrase.live
+        live, client = phrase.live, phrase.client
         if live is not None and not live.down:
             try:
-                answer = live.transcribe(phrase.audio, timeout_s=self.client.timeout_s, phrase=phrase.key)
+                answer = live.transcribe(phrase.audio, timeout_s=client.timeout_s, phrase=phrase.key)
             except Exception as exc:
                 if phrase.dropped:
-                    return  # cancelled: no answer is wanted, and the socket did nothing wrong
-                live.give_up(exc)  # this phrase and the rest of the take go the HTTP way
+                    return  # cancelled: no answer is wanted, and the stream did nothing wrong
+                live.give_up(exc)  # this phrase and the rest of the take go to the client
             else:
                 phrase.text, phrase.via = answer.text, live.ENGINE
                 phrase.answered_at = time.time()
                 self._finish(phrase)
                 return
         try:
-            phrase.text = self.client.transcribe(phrase.audio)
+            phrase.text = client.transcribe(phrase.audio)
         except Exception as exc:
-            self._failed(phrase, explain(exc, self.client.endpoint.name))
+            self._failed(phrase, explain(exc, client.name))
             return
-        phrase.via = ENGINE
+        phrase.via = client.engine
         phrase.answered_at = time.time()
         self._finish(phrase)
 
@@ -548,7 +555,7 @@ class Lane:
             try:
                 result.append(self.load_local())
             except Exception as exc:
-                print(f"api fallback: the speech model did not load: {exc}", file=sys.stderr, flush=True)
+                print(f"fallback: the speech model did not load: {exc}", file=sys.stderr, flush=True)
         loader = threading.Thread(target=load, daemon=True)
         loader.start()
         loader.join(LOCAL_LOAD_TIMEOUT_S)
@@ -558,31 +565,35 @@ class Lane:
 
 
 class Speech:
-    """What the segmenter talks to for the API. Deferred: finals go to the lane and come back as events.
-    `holds`: after stop, a recording's phrases wait for its end. `live`: a realtime stream that carries finals and
-    captions while it holds."""
+    """What the segmenter talks to for an engine elsewhere. Deferred: finals go to the lane and come back as events.
+    `client` transcribes a closed phrase: remote.Client for the API, bridge.Client for a Swift engine in the app.
+    `holds`: after stop, a recording's phrases wait for its end. `live`: a stream that carries finals and captions
+    while it holds. `partials`: captions from the client while there is no live stream, one request at a time."""
 
     ready = True
 
-    def __init__(self, lane: Lane, deferred: bool = True, live=None, holds: bool = False):
+    def __init__(self, lane: Lane, client, deferred: bool = True, live=None, holds: bool = False,
+                 partials: bool = False):
         self.lane = lane
+        self.client = client
         self.deferred = deferred
         self.live = live
         self.holds = holds
+        self.partials = Partials(client) if partials else None
 
     def partial(self, audio: np.ndarray, phrase) -> tuple[str, float] | None:
         if self.holds or self.lane.troubled(phrase[0]):
             return None
         if self.live is not None and not self.live.down:
             return self.live.offer(audio, phrase)
-        return self.lane.partials.offer(audio, phrase)
+        return self.partials.offer(audio, phrase) if self.partials else None
 
-    def submit(self, audio: np.ndarray, take: str | None, meta) -> None:
-        self.lane.submit(audio, take, meta, live=self.live)
+    def submit(self, audio: np.ndarray, take: str | None, meta=None) -> None:
+        self.lane.submit(audio, take, meta, self.client, live=self.live)
 
     def transcribe_array(self, audio: np.ndarray):
-        return self.lane.transcribe_now(audio), None, None
+        return self.lane.transcribe_now(audio, self.client), None, None
 
     def blocking(self) -> Speech:
         """The same speech for a retake, which waits for each phrase."""
-        return Speech(self.lane, deferred=False)
+        return Speech(self.lane, self.client, deferred=False)

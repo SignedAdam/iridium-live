@@ -13,6 +13,8 @@ struct MeetingDetail: View {
     let meeting: Meeting
     let meetings: MeetingsModel
     @Bindable var ui: MeetingsUI
+    /// The API provider's key, which the API engine is called with.
+    let api: ApiKey
     @State private var title = ""
     @State private var copied = false
     @State private var preparing = false
@@ -98,10 +100,17 @@ struct MeetingDetail: View {
                 MeetingIconButton(symbol: "xmark", tip: "Cancel", tint: accent) {
                     meetings.cancelTranscription(meeting.id)
                 }
+            } else if meetings.correcting.contains(meeting.id) {
+                HStack(spacing: 7) {
+                    Spinner().frame(width: 12, height: 12)
+                    Text("Correcting")
+                        .font(tiktok(12))
+                        .foregroundStyle(.white.opacity(0.85))
+                }
             } else if meeting.state == .failed {
-                TranscribeControl(title: "Retry", meeting: meeting, meetings: meetings)
+                TranscribeControl(title: "Retry", meeting: meeting, meetings: meetings, api: api)
             } else if meeting.state != .done {
-                TranscribeControl(title: "Transcribe", meeting: meeting, meetings: meetings)
+                TranscribeControl(title: "Transcribe", meeting: meeting, meetings: meetings, api: api)
             }
             if meeting.transcript != nil {
                 MeetingIconButton(symbol: copied ? "checkmark" : "doc.on.doc", tip: "Copy transcript") { copy() }
@@ -115,7 +124,12 @@ struct MeetingDetail: View {
         if meeting.state == .done {
             items.append(MenuItem(id: "retranscribe", title: "Re-transcribe", symbol: "arrow.clockwise",
                                   action: { meetings.transcribe(meeting.id) }))
-            items.append(MeetingEngines.chooserItem(for: meeting) { meetings.transcribe(meeting.id, engineID: $0) })
+            items.append(MeetingEngines.chooserItem(for: meeting, api: api) { meetings.transcribe(meeting.id, engineID: $0) })
+            if meetings.canCorrect {
+                items.append(MenuItem(id: "correct", title: "Correct with AI", symbol: "wand.and.stars",
+                                      enabled: !meetings.correcting.contains(meeting.id),
+                                      action: { meetings.correct(meeting.id) }))
+            }
             if meetings.canSummarize {
                 items.append(MenuItem(id: "summarize",
                                       title: meeting.summary == nil ? "Summarize" : "Regenerate summary",
@@ -348,51 +362,55 @@ struct MeetingMenuButton: View {
 
 @MainActor
 enum MeetingEngines {
-    static func stored(_ option: EngineOption) -> Bool {
-        guard let key = option.key else { return true }
-        return Setup.shared.keys[key] == true
+    /// The key an engine is called with: the API provider's for the API, else the engine's own.
+    static func key(_ option: EngineOption, api: ApiKey) -> ApiKey? {
+        option.id == EngineID.api ? api : option.key.flatMap(ApiKey.named)
     }
 
-    static func tag(_ option: EngineOption) -> String {
-        guard stored(option) else { return "Key needed" }
+    static func stored(_ option: EngineOption, api: ApiKey) -> Bool {
+        guard let key = key(option, api: api) else { return true }
+        return Setup.shared.keys[key.id] == true
+    }
+
+    static func tag(_ option: EngineOption, api: ApiKey) -> String {
+        guard stored(option, api: api) else { return "Key needed" }
         return option.local ? "On this Mac" : "Cloud"
     }
 
-    static func line(_ option: EngineOption) -> String {
-        option.local ? "Runs on this Mac, the audio stays here" : "Sends the audio to \(option.name)"
+    static func line(_ option: EngineOption, api: ApiKey) -> String {
+        option.local ? "Runs on this Mac, the audio stays here"
+                     : "Sends the audio to \(option.id == EngineID.api ? api.name : option.name)"
     }
 
-    static func keyName(_ option: EngineOption) -> String? {
-        option.key.flatMap { ApiKey.named($0)?.name ?? $0 }
-    }
-
-    static func items(for meeting: Meeting?, run: @escaping @MainActor (String) -> Void) -> [MenuItem] {
+    static func items(for meeting: Meeting?, api: ApiKey, run: @escaping @MainActor (String) -> Void) -> [MenuItem] {
         EngineFactory.options.map { option in
-            let held = stored(option)
-            var card = line(option)
-            if !held, let name = keyName(option) { card += ". Add the \(name) key in Settings" }
+            let held = stored(option, api: api)
+            var card = line(option, api: api)
+            if !held, let key = key(option, api: api) { card += ". Add the \(key.name) key in Settings" }
             let id = option.id
-            return MenuItem(id: "engine." + id, title: option.name, shortcut: tag(option),
+            return MenuItem(id: "engine." + id, title: option.name, shortcut: tag(option, api: api),
                             enabled: held, checked: meeting?.engineID == id,
                             detail: { AnyView(Text(card).frame(width: 186, alignment: .leading)) },
                             action: { run(id) })
         }
     }
 
-    static func settingsItems(selected: String, choose: @escaping @MainActor (String) -> Void) -> [MenuItem] {
+    static func settingsItems(selected: String, api: ApiKey, choose: @escaping @MainActor (String) -> Void) -> [MenuItem] {
         EngineFactory.options.map { option in
-            var card = line(option)
-            if !stored(option), let name = keyName(option) { card += ". Add the \(name) key below" }
+            var card = line(option, api: api)
+            if !stored(option, api: api), let key = key(option, api: api) {
+                card += option.id == EngineID.api ? ". Add the \(key.name) key under Provider" : ". Add the \(key.name) key below"
+            }
             let id = option.id
-            return MenuItem(id: "engine." + id, title: option.name, shortcut: tag(option), checked: id == selected,
+            return MenuItem(id: "engine." + id, title: option.name, shortcut: tag(option, api: api), checked: id == selected,
                             detail: { AnyView(Text(card).frame(width: 186, alignment: .leading)) },
                             action: { choose(id) })
         }
     }
 
-    static func chooserItem(for meeting: Meeting, run: @escaping @MainActor (String) -> Void) -> MenuItem {
+    static func chooserItem(for meeting: Meeting, api: ApiKey, run: @escaping @MainActor (String) -> Void) -> MenuItem {
         MenuItem(id: "transcribe.with", title: "Transcribe with", symbol: "cpu", action: {
-            MenuPanel.show(items(for: meeting, run: run), at: NSEvent.mouseLocation)
+            MenuPanel.show(items(for: meeting, api: api, run: run), at: NSEvent.mouseLocation)
         })
     }
 }
@@ -401,6 +419,7 @@ struct TranscribeControl: View {
     let title: String
     let meeting: Meeting
     let meetings: MeetingsModel
+    let api: ApiKey
     @State private var rect = MeetingRect()
     @State private var hovering = false
     @State private var hoveringChoice = false
@@ -437,7 +456,7 @@ struct TranscribeControl: View {
     }
 
     private func open() {
-        let items = MeetingEngines.items(for: meeting) { meetings.transcribe(meeting.id, engineID: $0) }
+        let items = MeetingEngines.items(for: meeting, api: api) { meetings.transcribe(meeting.id, engineID: $0) }
         if let frame = rect.screenRect {
             MenuPanel.show(items, under: frame)
         } else {
